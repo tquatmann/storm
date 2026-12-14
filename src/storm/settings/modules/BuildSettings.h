@@ -145,6 +145,17 @@ class BuildSettings : public ModuleSettings {
      */
     uint64_t getExplorationStateLimit() const;
 
+    /// Retrieves whether the new JANI sparse model builder (storm::builder::JaniSparseModelBuilder) shall be used.
+    bool isNewJaniBuilderSet() const;
+    /// Settings of the new JANI sparse model builder.
+    uint64_t getJaniBuilderThreads() const;
+    std::string getJaniBuilderStorage() const;
+    bool isJaniBuilderCanonicalOrderSet() const;
+    bool isJaniBuilderGenericStateSizeSet() const;
+    bool isJaniBuilderStatisticsSet() const;
+    std::string getJaniBuilderCommitMode() const;
+    bool isJaniBuilderNoExactTagsSet() const;
+
     // The name of the module.
     static const std::string moduleName;
 };
