@@ -1,6 +1,7 @@
 #include "storm/builder/sparsemodel/CompiledModel.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <set>
 
@@ -12,6 +13,7 @@
 #include "storm/expressions/BinaryNumericalFunctionExpression.h"
 #include "storm/expressions/BinaryRelationExpression.h"
 #include "storm/expressions/ExpressionManager.h"
+#include "storm/expressions/IntegerLiteralExpression.h"
 #include "storm/expressions/UnaryBooleanFunctionExpression.h"
 #include "storm/expressions/VariableExpression.h"
 #include "storm/solver/SmtSolver.h"
@@ -20,6 +22,11 @@
 #include "storm/utility/solver.h"
 
 namespace storm::builder::sparsemodel {
+
+template<typename Arithmetic>
+CompiledModel<Arithmetic>::CompiledModel(NumberDomain numberDomain) : numberDomain(numberDomain) {
+    STORM_LOG_ASSERT(numberDomain != NumberDomain::RationalFunctions || Arithmetic::IsExact, "Rational functions require exact arithmetic.");
+}
 
 template<typename Arithmetic>
 void CompiledModel<Arithmetic>::setOptions(storm::builder::BuilderOptions const& options) {
@@ -46,7 +53,47 @@ void CompiledModel<Arithmetic>::setLayout(StateLayout&& stateLayout) {
 
 template<typename Arithmetic>
 CompiledExpression CompiledModel<Arithmetic>::compileExpression(storm::expressions::Expression const& expression, std::optional<ValueKind> kind) {
+    if (parametricExpressions) {
+        STORM_LOG_THROW(
+            !parametricExpressions->dependsOnParameters(expression), storm::exceptions::InvalidArgumentException,
+            "The expression '" << expression
+                               << "' depends on an undefined constant. Undefined constants are only admitted in probabilities, rates, and rewards.");
+    }
     return compiler->compile(expression, kind);
+}
+
+template<typename Arithmetic>
+void CompiledModel<Arithmetic>::setParameters(std::set<storm::expressions::Variable> const& parameters) {
+    STORM_LOG_ASSERT(numberDomain == NumberDomain::RationalFunctions, "Parameters are only supported for rational functions.");
+    parametricExpressions = std::make_unique<ParametricExpressions>(parameters);
+}
+
+template<typename Arithmetic>
+CompiledNumber CompiledModel<Arithmetic>::compileNumber(storm::expressions::Expression const& expression) {
+    if constexpr (Arithmetic::IsExact) {
+        if (parametricExpressions && parametricExpressions->dependsOnParameters(expression)) {
+            return {CompiledExpression(), parametricExpressions->add(expression, *compiler)};
+        }
+    }
+    return {compileExpression(expression, ValueKind::Real)};
+}
+
+template<typename Arithmetic>
+CompiledNumber CompiledModel<Arithmetic>::compileInterval(storm::expressions::Expression const& lower, storm::expressions::Expression const& upper) {
+    STORM_LOG_ASSERT(numberDomain == NumberDomain::Intervals, "Unexpected interval.");
+    upperBounds.push_back(compileExpression(upper, ValueKind::Real));
+    return {compileExpression(lower, ValueKind::Real), static_cast<uint32_t>(upperBounds.size() - 1)};
+}
+
+template<typename Arithmetic>
+void CompiledModel<Arithmetic>::compileTransientValue(storm::expressions::Expression const& expression, uint64_t slot, CompiledAssignment& assignment) {
+    if (isParametricTransientVariable(slot)) {
+        CompiledNumber const number = compileNumber(expression);
+        assignment.value = number.value;
+        assignment.source = number.extension;
+    } else {
+        assignment.value = compileExpression(expression, transientVariables.getKind(slot));
+    }
 }
 
 template<typename Arithmetic>
@@ -60,55 +107,80 @@ typename Arithmetic::Value CompiledModel<Arithmetic>::evaluateConstantExpression
 }
 
 template<typename Arithmetic>
-void CompiledModel<Arithmetic>::detectAssignmentShape(storm::expressions::Expression const& expression, CompiledAssignment& assignment) const {
-    // Only integer- or Boolean-typed right-hand sides qualify. Real-typed ones need the integrality check.
-    if (!expression.hasIntegerType() && !expression.hasBooleanType()) {
-        return;
+std::optional<int64_t> CompiledModel<Arithmetic>::getIntegralConstant(storm::expressions::Expression const& expression) const {
+    auto const& base = expression.getBaseExpression();
+    if (base.isIntegerLiteralExpression()) {
+        return base.asIntegerLiteralExpression().getValue();
     }
+    if (expression.containsVariables()) {
+        return std::nullopt;
+    }
+    // Do not use the evaluation methods of storm::expressions::Expression as they consider the division of two integers as an integer division.
     try {
-        if (!expression.containsVariables()) {
-            assignment.constant = expression.hasBooleanType() ? (expression.evaluateAsBool() ? 1 : 0) : expression.evaluateAsInt();
-            assignment.shape = CompiledAssignment::Shape::Constant;
-            return;
+        ExpressionCode<Arithmetic> temporaryCode;
+        ExpressionCompiler<Arithmetic> temporaryCompiler(temporaryCode, *layout, transientVariables);
+        CompiledExpression const compiled = temporaryCompiler.compile(expression);
+        if (!compiled.isConstant) {
+            return std::nullopt;
         }
-        auto const& base = expression.getBaseExpression();
-        if (!base.isBinaryNumericalFunctionExpression()) {
-            return;
+        auto const value = temporaryCompiler.constantValue(compiled);
+        if constexpr (!Arithmetic::IsExact) {
+            if (compiled.kind == ValueKind::Real) {
+                constexpr double MaxExactInteger = 9007199254740992.0;  // 2^53
+                double const d = Arithmetic::toReal(value);
+                return std::nearbyint(d) == d && std::abs(d) <= MaxExactInteger ? std::optional<int64_t>(static_cast<int64_t>(d)) : std::nullopt;
+            }
+        } else if (!Arithmetic::fitsInt64(value)) {
+            return std::nullopt;
         }
-        auto const& binary = base.asBinaryNumericalFunctionExpression();
-        using OT = storm::expressions::BinaryNumericalFunctionExpression::OperatorType;
-        bool const plus = binary.getOperatorType() == OT::Plus;
-        if (!plus && binary.getOperatorType() != OT::Minus) {
-            return;
-        }
-        storm::expressions::Expression first(binary.getFirstOperand()), second(binary.getSecondOperand());
-        if (plus && !first.isVariable()) {
-            std::swap(first, second);  // c + x
-        }
-        if (!first.isVariable() || second.containsVariables() || !second.hasIntegerType()) {
-            return;
-        }
-        auto source = layout->getVariableIndex(first.getBaseExpression().asVariableExpression().getVariable());
-        if (!source || layout->getVariable(*source).encoding != PackedVariable::Encoding::UnsignedInt) {
-            return;
-        }
-        int64_t const c = second.evaluateAsInt();
-        if (!plus && c == std::numeric_limits<int64_t>::min()) {
-            return;
-        }
-        assignment.source = static_cast<uint32_t>(*source);
-        assignment.constant = plus ? c : -c;
-        assignment.shape = CompiledAssignment::Shape::VarPlusConst;
+        return Arithmetic::toInt(value);
     } catch (storm::exceptions::BaseException const&) {
-        assignment.shape = CompiledAssignment::Shape::General;  // errors are reported properly if the expression is evaluated
+        return std::nullopt;  // Errors are reported properly if the expression is evaluated.
     }
 }
 
 template<typename Arithmetic>
-void CompiledModel<Arithmetic>::beginDestination(uint64_t targetLocation, storm::expressions::Expression const& probability) {
+void CompiledModel<Arithmetic>::detectAssignmentShape(storm::expressions::Expression const& expression, CompiledAssignment& assignment) const {
+    if (auto const constant = getIntegralConstant(expression)) {
+        assignment.constant = *constant;
+        assignment.shape = CompiledAssignment::Shape::Constant;
+        return;
+    }
+    auto const& base = expression.getBaseExpression();
+    if (!base.isBinaryNumericalFunctionExpression()) {
+        return;
+    }
+    auto const& binary = base.asBinaryNumericalFunctionExpression();
+    using OT = storm::expressions::BinaryNumericalFunctionExpression::OperatorType;
+    bool const plus = binary.getOperatorType() == OT::Plus;
+    if (!plus && binary.getOperatorType() != OT::Minus) {
+        return;
+    }
+    storm::expressions::Expression first(binary.getFirstOperand()), second(binary.getSecondOperand());
+    if (plus && !first.isVariable()) {
+        std::swap(first, second);  // c + x
+    }
+    if (!first.isVariable()) {
+        return;
+    }
+    auto const source = layout->getVariableIndex(first.getBaseExpression().asVariableExpression().getVariable());
+    if (!source || layout->getVariable(*source).encoding != PackedVariable::Encoding::UnsignedInt) {
+        return;
+    }
+    auto const constant = getIntegralConstant(second);
+    if (!constant || (!plus && *constant == std::numeric_limits<int64_t>::min())) {
+        return;
+    }
+    assignment.source = static_cast<uint32_t>(*source);
+    assignment.constant = plus ? *constant : -*constant;
+    assignment.shape = CompiledAssignment::Shape::VarPlusConst;
+}
+
+template<typename Arithmetic>
+void CompiledModel<Arithmetic>::beginDestination(uint64_t targetLocation, CompiledNumber const& probability) {
     CompiledDestination destination;
     destination.targetLocation = static_cast<uint32_t>(targetLocation);
-    destination.probability = compileExpression(probability, ValueKind::Real);
+    destination.probability = probability;
     destination.levelsBegin = static_cast<uint32_t>(levels.size());
     destination.levelsEnd = destination.levelsBegin;
     destination.hasTransientAssignments = false;
@@ -128,7 +200,7 @@ void CompiledModel<Arithmetic>::addAssignment(storm::expressions::Variable const
     } else if (auto slot = transientVariables.getSlot(variable)) {
         assignment.target = CompiledAssignment::Target::TransientVariable;
         assignment.index = static_cast<uint32_t>(*slot);
-        assignment.value = compileExpression(expression, transientVariables.getKind(*slot));
+        compileTransientValue(expression, *slot, assignment);
         destinations.back().hasTransientAssignments = true;
     } else {
         STORM_LOG_THROW(false, storm::exceptions::WrongFormatException, "Assignment to unknown variable '" << variable.getName() << "'.");
@@ -147,8 +219,7 @@ void CompiledModel<Arithmetic>::appendAssignment(CompiledAssignment const& assig
 }
 
 template<typename Arithmetic>
-CompiledAssignment CompiledModel<Arithmetic>::compileArrayAssignment(std::string const& arrayName,
-                                                                     std::vector<storm::expressions::Expression> const& indices,
+CompiledAssignment CompiledModel<Arithmetic>::compileArrayAssignment(std::string const& arrayName, std::vector<storm::expressions::Expression> const& indices,
                                                                      std::vector<uint64_t> const& sizes,
                                                                      std::vector<std::optional<storm::expressions::Variable>> const& elements,
                                                                      storm::expressions::Expression const& expression) {
@@ -162,6 +233,7 @@ CompiledAssignment CompiledModel<Arithmetic>::compileArrayAssignment(std::string
     }
     STORM_LOG_ASSERT(stride == elements.size(), "Unexpected number of array elements.");
     std::optional<ValueKind> kind;
+    std::optional<uint64_t> transientSlot;
     access.isTransient = false;
     for (auto const& element : elements) {
         if (!element) {
@@ -173,22 +245,25 @@ CompiledAssignment CompiledModel<Arithmetic>::compileArrayAssignment(std::string
             auto slot = transientVariables.getSlot(*element);
             STORM_LOG_THROW(slot.has_value(), storm::exceptions::WrongFormatException, "Assignment to unknown array element '" << element->getName() << "'.");
             access.elements.push_back(static_cast<uint32_t>(*slot));
-            kind = transientVariables.getKind(*slot);
+            transientSlot = slot;
             access.isTransient = true;
         }
     }
     CompiledAssignment assignment;
     assignment.target = CompiledAssignment::Target::ArrayElement;
     assignment.index = static_cast<uint32_t>(arrayAccesses.size());
-    assignment.value = compileExpression(expression, kind);
+    if (transientSlot) {
+        compileTransientValue(expression, *transientSlot, assignment);
+    } else {
+        assignment.value = compileExpression(expression, kind);
+    }
     arrayAccesses.push_back(std::move(access));
     return assignment;
 }
 
 template<typename Arithmetic>
 void CompiledModel<Arithmetic>::addArrayAssignment(std::string const& arrayName, std::vector<storm::expressions::Expression> const& indices,
-                                                   std::vector<uint64_t> const& sizes,
-                                                   std::vector<std::optional<storm::expressions::Variable>> const& elements,
+                                                   std::vector<uint64_t> const& sizes, std::vector<std::optional<storm::expressions::Variable>> const& elements,
                                                    storm::expressions::Expression const& expression, int64_t level) {
     appendAssignment(compileArrayAssignment(arrayName, indices, sizes, elements, expression), level);
     destinations.back().hasTransientAssignments |= arrayAccesses.back().isTransient;
@@ -202,18 +277,16 @@ void CompiledModel<Arithmetic>::endDestination() {
     hasMultipleLevels |= destination.hasMultipleLevels;
 }
 
-namespace {
-/// Collects the conjuncts of the form "v = c" (or "v" / "!v" for Boolean v) of the given guard.
-/// Returns true iff all conjuncts are of this form.
-bool collectEqualityConjuncts(storm::expressions::Expression const& expression, StateLayout const& layout,
-                              std::vector<std::pair<uint64_t, int64_t>>& result) {
+template<typename Arithmetic>
+bool CompiledModel<Arithmetic>::collectEqualityConjuncts(storm::expressions::Expression const& expression,
+                                                         std::vector<std::pair<uint64_t, int64_t>>& result) const {
     auto const& base = expression.getBaseExpression();
     uint64_t const sizeBefore = result.size();
     if (base.isBinaryBooleanFunctionExpression() &&
         base.asBinaryBooleanFunctionExpression().getOperatorType() == storm::expressions::BinaryBooleanFunctionExpression::OperatorType::And) {
         auto const& conjunction = base.asBinaryBooleanFunctionExpression();
-        bool const first = collectEqualityConjuncts(storm::expressions::Expression(conjunction.getFirstOperand()), layout, result);
-        bool const second = collectEqualityConjuncts(storm::expressions::Expression(conjunction.getSecondOperand()), layout, result);
+        bool const first = collectEqualityConjuncts(storm::expressions::Expression(conjunction.getFirstOperand()), result);
+        bool const second = collectEqualityConjuncts(storm::expressions::Expression(conjunction.getSecondOperand()), result);
         return first && second;
     } else if (base.isBooleanLiteralExpression() && expression.evaluateAsBool()) {
         return true;
@@ -223,36 +296,32 @@ bool collectEqualityConjuncts(storm::expressions::Expression const& expression, 
         if (!first.isVariable()) {
             std::swap(first, second);
         }
-        if (first.isVariable() && !second.containsVariables()) {
-            if (auto index = layout.getVariableIndex(first.getBaseExpression().asVariableExpression().getVariable())) {
-                try {
-                    int64_t const value = second.hasBooleanType() ? (second.evaluateAsBool() ? 1 : 0) : second.evaluateAsInt();
-                    result.emplace_back(*index, value);
-                } catch (storm::exceptions::BaseException const&) {
-                    // not an integer constant
+        if (first.isVariable()) {
+            if (auto index = layout->getVariableIndex(first.getBaseExpression().asVariableExpression().getVariable())) {
+                if (auto value = getIntegralConstant(second)) {
+                    result.emplace_back(*index, *value);
                 }
             }
         }
     } else if (base.isVariableExpression() && expression.hasBooleanType()) {
-        if (auto index = layout.getVariableIndex(base.asVariableExpression().getVariable())) {
+        if (auto index = layout->getVariableIndex(base.asVariableExpression().getVariable())) {
             result.emplace_back(*index, 1);
         }
     } else if (base.isUnaryBooleanFunctionExpression()) {
         storm::expressions::Expression operand(base.asUnaryBooleanFunctionExpression().getOperand());
         if (operand.isVariable()) {
-            if (auto index = layout.getVariableIndex(operand.getBaseExpression().asVariableExpression().getVariable())) {
+            if (auto index = layout->getVariableIndex(operand.getBaseExpression().asVariableExpression().getVariable())) {
                 result.emplace_back(*index, 0);
             }
         }
     }
     return result.size() == sizeBefore + 1;
 }
-}  // namespace
 
 template<typename Arithmetic>
 void CompiledModel<Arithmetic>::createPrefilter(CompiledEdge& edge, storm::expressions::Expression const& guard) {
     std::vector<std::pair<uint64_t, int64_t>> conjuncts;
-    bool exact = collectEqualityConjuncts(guard, *layout, conjuncts);
+    bool exact = collectEqualityConjuncts(guard, conjuncts);
     std::map<uint32_t, std::pair<uint64_t, uint64_t>> tests;  // word -> (mask, value)
     bool unsatisfiable = false;
     for (auto const& [index, value] : conjuncts) {
@@ -334,7 +403,7 @@ uint32_t CompiledModel<Arithmetic>::addEdge(CompiledEdge&& edge, storm::expressi
 template<typename Arithmetic>
 void CompiledModel<Arithmetic>::createDispatch(ActionEdges& ae) {
     constexpr uint64_t MinEdges = 4;
-    constexpr int64_t MaxBuckets = 4096;
+    constexpr uint64_t MaxBuckets = 4096;
     uint64_t const numLocations = ae.locationOffsets.size() - 1;
     for (uint64_t location = 0; location < numLocations; ++location) {
         auto [begin, end] = ae.edgesAt(location);
@@ -346,7 +415,7 @@ void CompiledModel<Arithmetic>::createDispatch(ActionEdges& ae) {
         std::vector<std::vector<std::pair<uint64_t, int64_t>>> conjuncts(numEdges);
         std::map<uint64_t, uint64_t> count;  // variable -> #edges with an equality conjunct
         for (uint64_t k = 0; k < numEdges; ++k) {
-            collectEqualityConjuncts(guards[begin[k]], *layout, conjuncts[k]);
+            collectEqualityConjuncts(guards[begin[k]], conjuncts[k]);
             std::set<uint64_t> vars;
             for (auto const& [var, value] : conjuncts[k]) {
                 vars.insert(var);
@@ -358,7 +427,8 @@ void CompiledModel<Arithmetic>::createDispatch(ActionEdges& ae) {
         std::optional<uint64_t> best;
         for (auto const& [var, c] : count) {
             auto const& pv = layout->getVariable(var);
-            if (pv.upper - pv.lower + 1 > MaxBuckets || pv.upper < pv.lower) {
+            // Unsigned arithmetic as the difference might exceed the range of int64_t
+            if (static_cast<uint64_t>(pv.upper) - static_cast<uint64_t>(pv.lower) >= MaxBuckets) {
                 continue;
             }
             if (!best || c > count[*best]) {
@@ -522,6 +592,23 @@ bool CompiledModel<Arithmetic>::isSpecialLabel(std::string const& label) {
 }
 
 template<typename Arithmetic>
+storm::expressions::SimpleValuation CompiledModel<Arithmetic>::toValuation(uint64_t const* state) const {
+    storm::expressions::SimpleValuation result(getManager().getSharedPointer());
+    for (uint64_t i = 0; i < layout->getVariables().size(); ++i) {
+        auto const& pv = layout->getVariable(i);
+        if (layout->getOutOfBoundsVariableIndex() == i) {
+            continue;
+        }
+        if (pv.encoding == PackedVariable::Encoding::Bool) {
+            result.setBooleanValue(pv.variable, pv.read(state) != 0);
+        } else {
+            result.setIntegerValue(pv.variable, pv.read(state));
+        }
+    }
+    return result;
+}
+
+template<typename Arithmetic>
 void CompiledModel<Arithmetic>::enumerateInitialStates(std::function<void(uint64_t const*)> const& callback) const {
     std::vector<uint64_t> state(layout->getNumberOfWords() + 1, 0);
 
@@ -607,8 +694,7 @@ void CompiledModel<Arithmetic>::enumerateInitialStates(std::function<void(uint64
     ExpressionCode<Arithmetic> restrictionCode;
     std::optional<CompiledExpression> compiledRestriction;
     if (initialStatesRestriction.isInitialized()) {
-        compiledRestriction =
-            ExpressionCompiler<Arithmetic>(restrictionCode, *layout, transientVariables).compile(initialStatesRestriction, ValueKind::Bool);
+        compiledRestriction = ExpressionCompiler<Arithmetic>(restrictionCode, *layout, transientVariables).compile(initialStatesRestriction, ValueKind::Bool);
     }
     CompiledExpressionEvaluator<Arithmetic> evaluator(restrictionCode);
     EvaluationContext<Arithmetic> const context{state.data(), transientDefaults.data()};

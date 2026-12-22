@@ -1,9 +1,18 @@
 #pragma once
 
+#include <map>
 #include <span>
+#include <string>
+#include <type_traits>
+#include <vector>
 
+#include "storm/adapters/JsonForward.h"
+#include "storm/builder/BuilderOptions.h"
+#include "storm/builder/sparsemodel/StateGenerator.h"
 #include "storm/expressions/SimpleValuation.h"
-#include "storm/generator/PrismNextStateGenerator.h"
+#include "storm/generator/CompressedState.h"
+#include "storm/generator/StateBehavior.h"
+#include "storm/generator/VariableInformation.h"
 #include "storm/languages/prism/Program.h"
 #include "storm/utility/random.h"
 
@@ -12,7 +21,7 @@ namespace simulator {
 
 /**
  * This class provides a simulator interface on the prism program,
- * and uses the next state generator. While the next state generator has been tuned,
+ * and uses the same code as the sparse model builder to compute the behavior of states. While this code has been tuned,
  * it is not targeted for simulation purposes. In particular, we (as of now)
  * always extend all actions as soon as we arrive in a state.
  * This may cause significant overhead, especially with a larger branching factor.
@@ -25,6 +34,8 @@ namespace simulator {
  */
 template<typename ValueType>
 class DiscreteTimePrismProgramSimulator {
+    static_assert(std::is_same_v<ValueType, double>, "The simulator only supports doubles.");
+
    public:
     /**
      * Initialize the simulator for a given prism program.
@@ -32,7 +43,7 @@ class DiscreteTimePrismProgramSimulator {
      * @param program The prism program. Should have a unique initial state.
      * @param options The generator options that are used to generate successor states.
      */
-    DiscreteTimePrismProgramSimulator(storm::prism::Program const& program, storm::generator::NextStateGeneratorOptions const& options);
+    DiscreteTimePrismProgramSimulator(storm::prism::Program const& program, storm::builder::BuilderOptions const& options);
     /**
      * Set the simulation seed.
      */
@@ -59,7 +70,7 @@ class DiscreteTimePrismProgramSimulator {
      * @return A vector with te number of rewards.
      */
     std::vector<ValueType> const& getLastRewards() const;
-    generator::CompressedState const& getCurrentState() const;
+    generator::CompressedState getCurrentState() const;
     expressions::SimpleValuation getCurrentStateAsValuation() const;
     std::vector<std::string> getCurrentStateLabelling() const;
 
@@ -90,31 +101,31 @@ class DiscreteTimePrismProgramSimulator {
     /**
      * Helper function for (temp) storing states.
      */
-    uint32_t getOrAddStateIndex(generator::CompressedState const&);
+    uint32_t getOrAddStateIndex(uint64_t const* state);
 
     /// The program that we are simulating.
     storm::prism::Program const& program;
-    /// The current state in the program, in its compressed form.
-    generator::CompressedState currentState;
-    /// Generator for the next states
-    std::shared_ptr<storm::generator::PrismNextStateGenerator<ValueType, uint32_t>> stateGenerator;
+    /// Computes the behavior of states
+    storm::builder::sparsemodel::StateGenerator stateGenerator;
+    /// The representation of states that is used in the interface
+    storm::generator::VariableInformation variableInformation;
+    /// For each label of the program, the corresponding predicate of the state generator
+    std::vector<uint64_t> labelPredicates;
+    /// The current state in the program, as represented by the state generator.
+    std::vector<uint64_t> currentState;
     /// Obtained behavior of a state
     generator::StateBehavior<ValueType> behavior;
+    /// The names of the reward models.
+    std::vector<std::string> rewardNames;
     /// Helper for last action reward construction
     std::vector<ValueType> zeroRewards;
     /// Stores the action rewards from the last action.
     std::vector<ValueType> lastActionRewards;
     /// Random number generator
     storm::utility::RandomProbabilityGenerator<ValueType> generator;
-    /// Data structure to temp store states.
-    storm::storage::BitVectorHashMap<uint32_t> stateToId;
-
-    std::unordered_map<uint32_t, generator::CompressedState> idToState;
-
-   private:
-    // Create a callback for the next-state generator to enable it to request the index of states.
-    std::function<uint32_t(generator::CompressedState const&)> stateToIdCallback =
-        std::bind(&DiscreteTimePrismProgramSimulator<ValueType>::getOrAddStateIndex, this, std::placeholders::_1);
+    /// Data structures to temp store states.
+    std::map<std::vector<uint64_t>, uint32_t> stateToId;
+    std::vector<std::vector<uint64_t> const*> idToState;  // points to the keys of stateToId
 };
 }  // namespace simulator
 }  // namespace storm

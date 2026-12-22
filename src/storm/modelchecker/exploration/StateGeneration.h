@@ -1,16 +1,15 @@
 #pragma once
 
-#include "storm/generator/CompressedState.h"
-#include "storm/generator/PrismNextStateGenerator.h"
+#include <cstdint>
+#include <memory>
+#include <vector>
 
-#include "storm/storage/sparse/StateStorage.h"
+#include "storm/builder/sparsemodel/StateGenerator.h"
+#include "storm/expressions/Expression.h"
+#include "storm/generator/StateBehavior.h"
+#include "storm/languages/prism/Program.h"
 
 namespace storm {
-namespace generator {
-template<typename ValueType, typename StateType>
-class PrismNextStateGenerator;
-}
-
 namespace modelchecker {
 namespace exploration_detail {
 
@@ -22,8 +21,10 @@ class StateGeneration {
    public:
     StateGeneration(storm::prism::Program const& program, ExplorationInformation<StateType, ValueType>& explorationInformation,
                     storm::expressions::Expression const& conditionStateExpression, storm::expressions::Expression const& targetStateExpression);
+    ~StateGeneration();
 
-    void load(storm::generator::CompressedState const& state);
+    /// Sets the state (which must have been discovered before) that the functions below refer to.
+    void load(StateType const& state);
 
     std::vector<StateType> getInitialStates();
 
@@ -40,13 +41,21 @@ class StateGeneration {
     bool isTargetState() const;
 
    private:
-    storm::generator::PrismNextStateGenerator<ValueType, StateType> generator;
-    std::function<StateType(storm::generator::CompressedState const&)> stateToIdCallback;
+    struct Storage;  // Stores all discovered states
 
-    storm::storage::sparse::StateStorage<StateType> stateStorage;
+    /// Retrieves the id of the state. Informs the exploration information about new states.
+    StateType getOrAddState(uint64_t const* state);
+    uint64_t const* getCurrentState() const;
 
-    storm::expressions::Expression conditionStateExpression;
-    storm::expressions::Expression targetStateExpression;
+    ExplorationInformation<StateType, ValueType>& explorationInformation;
+    storm::builder::sparsemodel::StateGenerator generator;
+    std::unique_ptr<Storage> storage;
+    std::vector<StateType> initialStates;
+    StateType currentState;
+
+    // Identifiers of the predicates
+    uint64_t conditionPredicate;
+    uint64_t targetPredicate;
 };
 
 }  // namespace exploration_detail

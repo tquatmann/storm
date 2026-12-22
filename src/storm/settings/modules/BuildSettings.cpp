@@ -40,7 +40,7 @@ const std::string noSimplifyOptionName = "no-simplify";
 const std::string bitsForUnboundedVariablesOptionName = "int-bits";
 const std::string performLocationElimination = "location-elimination";
 const std::string explorationStateLimitOptionName = "state-limit";
-const std::string sparseBuilderOptionName = "sparse-builder";
+const std::string legacyBuilderOptionName = "legacy";
 const std::string pedanticOptionName = "pedantic";
 const std::string sparseBuilderThreadsOptionName = "sparse-builder-threads";
 const std::string sparseBuilderStorageOptionName = "sparse-builder-storage";
@@ -136,49 +136,46 @@ BuildSettings::BuildSettings() : ModuleSettings(moduleName) {
                         .addArgument(storm::settings::ArgumentBuilder::createUnsignedIntegerArgument("number", "states to explore before stopping.").build())
                         .build());
 
-    std::vector<std::string> sparseBuilders = {"legacy", "new"};
-    this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderOptionName, false,
-                                                   "Selects the builder that is used to build sparse models from JANI and PRISM.")
-                        .setIsAdvanced()
-                        .addArgument(storm::settings::ArgumentBuilder::createStringArgument("name", "The name of the builder.")
-                                         .addValidatorString(ArgumentValidatorFactory::createMultipleChoiceValidator(sparseBuilders))
-                                         .setDefaultValueString("legacy")
-                                         .build())
-                        .build());
-    this->addOption(storm::settings::OptionBuilder(moduleName, pedanticOptionName, false,
-                                                   "If set, integers and rational numbers of arbitrary precision are used while building sparse models from JANI "
-                                                   "and PRISM. This uses the new sparse model builder. The precision of the subsequent analysis is not affected.")
+    this->addOption(storm::settings::OptionBuilder(moduleName, legacyBuilderOptionName, true,
+                                                   "If set, the legacy builder is used to build sparse models from JANI and PRISM.")
                         .setIsAdvanced()
                         .build());
-    this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderThreadsOptionName, false,
-                                                   "Sets the number of threads used by the new sparse model builder (0 = number of hardware threads).")
-                        .setIsAdvanced()
-                        .addArgument(storm::settings::ArgumentBuilder::createUnsignedIntegerArgument("number", "The number of threads.")
-                                         .setDefaultValueUnsignedInteger(1)
-                                         .build())
-                        .build());
+    this->addOption(
+        storm::settings::OptionBuilder(moduleName, pedanticOptionName, false,
+                                       "If set, integers and rational numbers of arbitrary precision are used while building sparse models from JANI "
+                                       "and PRISM. The precision of the subsequent analysis is not affected.")
+            .setIsAdvanced()
+            .build());
+    this->addOption(
+        storm::settings::OptionBuilder(moduleName, sparseBuilderThreadsOptionName, false,
+                                       "Sets the number of threads used by the sparse model builder (0 = number of hardware threads).")
+            .setIsAdvanced()
+            .addArgument(
+                storm::settings::ArgumentBuilder::createUnsignedIntegerArgument("number", "The number of threads.").setDefaultValueUnsignedInteger(1).build())
+            .build());
     std::vector<std::string> storages = {"auto", "sequential", "sharded", "lockfree"};
-    this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderStorageOptionName, false, "Sets the state storage used by the new sparse model builder.")
-                        .setIsAdvanced()
-                        .addArgument(storm::settings::ArgumentBuilder::createStringArgument("name", "The name of the storage.")
-                                         .addValidatorString(ArgumentValidatorFactory::createMultipleChoiceValidator(storages))
-                                         .setDefaultValueString("auto")
-                                         .build())
-                        .build());
+    this->addOption(
+        storm::settings::OptionBuilder(moduleName, sparseBuilderStorageOptionName, false, "Sets the state storage used by the sparse model builder.")
+            .setIsAdvanced()
+            .addArgument(storm::settings::ArgumentBuilder::createStringArgument("name", "The name of the storage.")
+                             .addValidatorString(ArgumentValidatorFactory::createMultipleChoiceValidator(storages))
+                             .setDefaultValueString("auto")
+                             .build())
+            .build());
     this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderCanonicalOptionName, false,
-                                                   "If set, the new sparse model builder numbers states canonically (independent of thread scheduling).")
+                                                   "If set, the sparse model builder numbers states canonically (independent of thread scheduling).")
                         .setIsAdvanced()
                         .build());
     this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderGenericStateSizeOptionName, false,
-                                                   "If set, the new sparse model builder does not use specialized code for small states.")
+                                                   "If set, the sparse model builder does not use specialized code for small states.")
                         .setIsAdvanced()
                         .build());
-    this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderStatisticsOptionName, false, "If set, the new sparse model builder prints statistics.")
+    this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderStatisticsOptionName, false, "If set, the sparse model builder prints statistics.")
                         .setIsAdvanced()
                         .build());
     std::vector<std::string> commitModes = {"online", "end"};
     this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderCommitOptionName, false,
-                                                   "Sets when the new sparse model builder appends the results of parallel workers to the transition matrix.")
+                                                   "Sets when the sparse model builder appends the results of parallel workers to the transition matrix.")
                         .setIsAdvanced()
                         .addArgument(storm::settings::ArgumentBuilder::createStringArgument("mode", "The commit mode.")
                                          .addValidatorString(ArgumentValidatorFactory::createMultipleChoiceValidator(commitModes))
@@ -186,13 +183,13 @@ BuildSettings::BuildSettings() : ModuleSettings(moduleName) {
                                          .build())
                         .build());
     this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderNoExactTagsOptionName, false,
-                                                   "If set, the new sparse model builder does not store small states directly in the hash table.")
+                                                   "If set, the sparse model builder does not store small states directly in the hash table.")
                         .setIsAdvanced()
                         .build());
 }
 
-bool BuildSettings::isNewSparseBuilderSet() const {
-    return this->getOption(sparseBuilderOptionName).getArgumentByName("name").getValueAsString() == "new" || isPedanticSet();
+bool BuildSettings::isLegacySparseBuilderSet() const {
+    return this->getOption(legacyBuilderOptionName).getHasOptionBeenSet();
 }
 
 bool BuildSettings::isPedanticSet() const {

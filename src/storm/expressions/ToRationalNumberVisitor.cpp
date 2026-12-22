@@ -59,6 +59,8 @@ boost::any ToRationalNumberVisitor<RationalNumberType>::visit(BinaryNumericalFun
             result = firstOperandAsRationalNumber * secondOperandAsRationalNumber;
             return result;
         case BinaryNumericalFunctionExpression::OperatorType::Divide:
+            STORM_LOG_THROW(!storm::utility::isZero(secondOperandAsRationalNumber), storm::exceptions::InvalidArgumentException,
+                            "Division by zero in expression '" << expression << "'.");
             result = firstOperandAsRationalNumber / secondOperandAsRationalNumber;
             return result;
         case BinaryNumericalFunctionExpression::OperatorType::Min:
@@ -71,6 +73,8 @@ boost::any ToRationalNumberVisitor<RationalNumberType>::visit(BinaryNumericalFun
             STORM_LOG_THROW(storm::utility::isInteger(secondOperandAsRationalNumber), storm::exceptions::InvalidArgumentException,
                             "Exponent of power operator must be an integer.");
             auto exponentAsInteger = storm::utility::convertNumber<int_fast64_t>(secondOperandAsRationalNumber);
+            STORM_LOG_THROW(exponentAsInteger >= 0 || !storm::utility::isZero(firstOperandAsRationalNumber), storm::exceptions::InvalidArgumentException,
+                            "Division by zero in expression '" << expression << "'.");
             result = storm::utility::pow(firstOperandAsRationalNumber, exponentAsInteger);
             return result;
         }

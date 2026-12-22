@@ -621,3 +621,30 @@ TEST(Expression, LinearCoefficientsTest) {
     EXPECT_FALSE(visitor.tryGetLinearCoefficients(x.getExpression() <= y.getExpression()).has_value());
     EXPECT_THROW(visitor.getLinearCoefficients(x.getExpression() * y.getExpression()), storm::exceptions::InvalidArgumentException);
 }
+
+TEST(Expression, RoundingAndRemainder) {
+    auto const managerPointer = std::make_shared<storm::expressions::ExpressionManager>();
+    auto& manager = *managerPointer;
+    auto const x = manager.declareIntegerVariable("x");
+    storm::expressions::SimpleValuation valuation(managerPointer);
+    for (auto const& [value, truncated] : std::vector<std::pair<double, int64_t>>{{4.25, 4}, {-4.25, -4}, {0.0, 0}, {-0.75, 0}}) {
+        EXPECT_EQ(truncated, storm::expressions::truncate(manager.rational(value)).simplify().evaluateAsInt()) << value;
+        EXPECT_EQ(value < 0 ? -1 : (value > 0 ? 1 : 0), storm::expressions::sign(manager.rational(value)).simplify().evaluateAsInt()) << value;
+    }
+    // The remainder is never negative and the quotient is integral
+    for (int64_t divisor : {1, 2, 3, 7, -1, -2, -3, -7}) {
+        auto const remainder = x.getExpression() % manager.integer(divisor);
+        for (int64_t value = -8; value <= 8; ++value) {
+            int64_t const expected = ((value % divisor) + std::abs(divisor)) % std::abs(divisor);
+            valuation.setIntegerValue(x, value);
+            EXPECT_EQ(expected, remainder.evaluateAsInt(&valuation)) << value << " % " << divisor;
+            EXPECT_EQ(expected, remainder.evaluateAsDouble(&valuation)) << value << " % " << divisor;
+            EXPECT_EQ(expected, (manager.integer(value) % manager.integer(divisor)).simplify().evaluateAsInt()) << value << " % " << divisor;
+        }
+    }
+    // Divisions by zero are not simplified
+    EXPECT_FALSE((manager.integer(1) / manager.integer(0)).simplify().isLiteral());
+    EXPECT_FALSE((manager.integer(1) % manager.integer(0)).simplify().isLiteral());
+    EXPECT_FALSE((manager.rational(0.5) / manager.rational(0.0)).simplify().isLiteral());
+    EXPECT_FALSE(storm::expressions::pow(manager.rational(0.0), manager.integer(-1), true).simplify().isLiteral());
+}

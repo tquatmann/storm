@@ -6,10 +6,14 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
+#include "storm/builder/sparsemodel/Numbers.h"
+#include "storm/builder/sparsemodel/ParametricExpressions.h"
 #include "storm/builder/sparsemodel/StateLayout.h"
+#include "storm/expressions/SimpleValuation.h"
 #include "storm/storage/PlayerIndex.h"
 #include "storm/storage/valuations/compiledexpressions/ExpressionCode.h"
 #include "storm/storage/valuations/compiledexpressions/ExpressionCompiler.h"
@@ -39,6 +43,17 @@ enum class ModelKind { Dtmc, Ctmc, Mdp, Ma, Pomdp, Smg };
 /// Index of the action of edges without an action label. JANI's silent action and unlabelled commands in PRISM both have this index.
 constexpr uint64_t SilentActionIndex = 0;
 
+/// A probability, rate, or reward.
+struct CompiledNumber {
+    CompiledExpression value;  // the value or the lower bound of an interval. Not used if the number depends on parameters.
+    /// The index of the upper bound (in CompiledModel::upperBounds) or the index of the expression in CompiledModel::parametricExpressions.
+    uint32_t extension{None};
+    static constexpr uint32_t None = std::numeric_limits<uint32_t>::max();
+    bool hasExtension() const {
+        return extension != None;
+    }
+};
+
 struct CompiledAssignment {
     enum class Target : uint8_t { StateVariable, TransientVariable, ArrayElement };
     /// Common shapes of assignments to state variables that are carried out without evaluating an expression.
@@ -48,10 +63,10 @@ struct CompiledAssignment {
         VarPlusConst  // the value is (state variable `source`) + `constant` (covers x + c, c + x, x - c)
     };
     Target target;
-    uint32_t index;  // index of the state variable (in the layout), the transient slot, or the array access (in CompiledModel::arrayAccesses)
-    CompiledExpression value;   // always compiled (also used as fallback, e.g., on integer overflow)
+    uint32_t index;            // index of the state variable (in the layout), the transient slot, or the array access (in CompiledModel::arrayAccesses)
+    CompiledExpression value;  // always compiled (also used as fallback, e.g., on integer overflow)
     Shape shape{Shape::General};
-    uint32_t source{0};
+    uint32_t source{CompiledNumber::None};  // VarPlusConst: see above. Transient variables: the extension of the assigned number (see CompiledNumber).
     int64_t constant{0};
 };
 
@@ -63,7 +78,7 @@ struct CompiledArrayAccess {
         uint64_t stride;  // distance of consecutive elements in `elements`
     };
     std::string arrayName;
-    std::vector<Index> indices;     // one for each dimension
+    std::vector<Index> indices;      // one for each dimension
     std::vector<uint32_t> elements;  // the state variables (indices in the layout) or transient slots that represent the elements
     bool isTransient;
     static constexpr uint32_t NoElement = std::numeric_limits<uint32_t>::max();  // for arrays whose inner arrays have different sizes
@@ -77,7 +92,7 @@ struct AssignmentLevel {
 
 struct CompiledDestination {
     uint32_t targetLocation;
-    CompiledExpression probability;  // or the rate if CompiledModel::ratesAtDestinations holds
+    CompiledNumber probability;       // or the rate if CompiledModel::ratesAtDestinations holds
     uint32_t levelsBegin, levelsEnd;  // range in CompiledModel::levels
     bool hasTransientAssignments;
     bool hasMultipleLevels;
@@ -88,8 +103,8 @@ struct CompiledEdge {
     uint64_t actionIndex;
     uint64_t originEncoding;  // identifies the edge in the input model (see CompiledModel::createChoiceOrigins)
     CompiledExpression guard;
-    bool hasRate{false};      // true if the edge has an exponentially distributed delay (or, for DTMCs, a weight)
-    CompiledExpression rate;  // only if hasRate and not CompiledModel::ratesAtDestinations
+    bool hasRate{false};                                    // true if the edge has an exponentially distributed delay (or, for DTMCs, a weight)
+    CompiledNumber rate;                                    // only if hasRate and not CompiledModel::ratesAtDestinations
     uint64_t player{storm::storage::INVALID_PLAYER_INDEX};  // owner if the edge is taken independently (games only)
     uint32_t destinationsBegin, destinationsEnd;
     std::vector<uint32_t> writtenStateVariables;  // sorted
@@ -155,7 +170,7 @@ struct ActionEdges {
 
 struct SyncVector {
     uint64_t outputAction;
-    std::vector<uint32_t> participants;    // indices in CompiledModel::actionEdges, ordered by automaton index
+    std::vector<uint32_t> participants;  // indices in CompiledModel::actionEdges, ordered by automaton index
     bool mayHaveWriteConflicts{false};
     uint64_t player{storm::storage::INVALID_PLAYER_INDEX};  // owner (games only)
 };
@@ -170,11 +185,11 @@ struct CompiledAutomaton {
 
 struct CompiledRewardModel {
     std::string name;
-    std::optional<CompiledExpression> stateReward;  // evaluated in each state
+    std::optional<CompiledNumber> stateReward;  // evaluated in each state
     // Rewards of choices are either given for each destination (evaluated in the state after taking the transition) or by the action of the choice
     // (evaluated in the source state). In the latter case, actions beyond the size of the vector and actions without expression yield no reward.
-    std::optional<CompiledExpression> destinationReward;
-    std::optional<std::vector<std::optional<CompiledExpression>>> actionRewards;
+    std::optional<CompiledNumber> destinationReward;
+    std::optional<std::vector<std::optional<CompiledNumber>>> actionRewards;
 
     bool hasStateRewards() const {
         return stateReward.has_value();
@@ -186,6 +201,7 @@ struct CompiledRewardModel {
 
 /// Part of the observation of a state that is given by an expression.
 struct CompiledObservation {
+    std::string name;
     storm::expressions::Variable variable;  // only initialized if observation valuations are built
     CompiledExpression expression;
 };
@@ -219,13 +235,21 @@ class CompiledModel {
     }
     ExpressionCode<Arithmetic> expressionCode;
 
+    // --- probabilities, rates, and rewards that are not just reals ---
+    NumberDomain const numberDomain;
+    std::vector<CompiledExpression> upperBounds;                   // only for intervals
+    std::unique_ptr<ParametricExpressions> parametricExpressions;  // only for rational functions
+    bool isParametricTransientVariable(uint64_t slot) const {
+        return parametricExpressions && parametricExpressions->isParametricTransientVariable(slot);
+    }
+
     // --- transient variables ---
     UnpackedVariables transientVariables;
     std::vector<Value> transientDefaults;
     std::vector<std::optional<std::pair<int64_t, int64_t>>> transientIntegerBounds;  // per transient variable (for exploration checks)
 
     // --- structure ---
-    bool hasLocations{true};           // if false, each automaton has just one location which is not part of the state
+    bool hasLocations{true};          // if false, each automaton has just one location which is not part of the state
     bool ratesAtDestinations{false};  // if true, the rates of an edge are given at its destinations (and not as rate of the edge and probabilities)
     std::vector<CompiledAutomaton> automata;
     std::vector<CompiledAssignment> assignments;
@@ -249,6 +273,7 @@ class CompiledModel {
     std::vector<std::pair<std::string, CompiledExpression>> labels;  // sorted by name, unique
     std::vector<std::pair<CompiledExpression, bool>> terminalStates;
     bool needsLocationTransientsForState{false};    // state rewards, labels or terminal states may depend on transient variables
+    bool needsLocationTransientsForEdges{false};    // guards, rates or probabilities depend on transient variables that are assigned at locations
     std::vector<CompiledObservation> observations;  // in addition to observable variables
     std::map<std::string, storm::storage::PlayerIndex> playerNameToIndex;
 
@@ -266,6 +291,9 @@ class CompiledModel {
     std::string stateToString(uint64_t const* state) const {
         return layout->toString(state);
     }
+
+    /// Retrieves the values of all state variables (without the artificial out-of-bounds variable).
+    storm::expressions::SimpleValuation toValuation(uint64_t const* state) const;
 
     /// Enumerates the initial states. The callback is invoked with a pointer to the packed state (getLayout().getNumberOfWords() words).
     void enumerateInitialStates(std::function<void(uint64_t const*)> const& callback) const;
@@ -285,16 +313,16 @@ class CompiledModel {
                                                                                        std::vector<std::vector<uint64_t>> const& identifierToEdges) const = 0;
 
    protected:
-    CompiledModel() = default;
+    CompiledModel(NumberDomain numberDomain);
 
     // --- information on initial states ---
     struct InitialVariable {
         uint64_t layoutIndex;
         std::optional<int64_t> value;  // if not given, all values of the variable's domain are considered
     };
-    std::vector<InitialVariable> initialVariables;           // all variables except for locations
+    std::vector<InitialVariable> initialVariables;            // all variables except for locations
     storm::expressions::Expression initialStatesRestriction;  // not initialized if there is no restriction
-    std::vector<std::vector<uint64_t>> initialLocations;     // for each automaton. Empty if the model has no locations
+    std::vector<std::vector<uint64_t>> initialLocations;      // for each automaton. Empty if the model has no locations
     /// All constraints that characterize the initial states. Only used if the initial states can not be enumerated explicitly.
     virtual std::vector<storm::expressions::Expression> getInitialStateConstraints() const = 0;
 
@@ -304,12 +332,20 @@ class CompiledModel {
     /// Sets the layout. Expressions can be compiled after this point. Transient variables need to be added before.
     void setLayout(StateLayout&& stateLayout);
 
+    /// Declares the parameters of the model. All probabilities, rates, and rewards may depend on them.
+    void setParameters(std::set<storm::expressions::Variable> const& parameters);
+
     CompiledExpression compileExpression(storm::expressions::Expression const& expression, std::optional<ValueKind> kind);
+    /// Compiles a probability, rate, or reward
+    CompiledNumber compileNumber(storm::expressions::Expression const& expression);
+    CompiledNumber compileInterval(storm::expressions::Expression const& lower, storm::expressions::Expression const& upper);
+    /// Compiles the right-hand side of an assignment to a transient variable
+    void compileTransientValue(storm::expressions::Expression const& expression, uint64_t slot, CompiledAssignment& assignment);
     /// Compiles an expression without variables and returns its value.
     Value evaluateConstantExpression(storm::expressions::Expression const& expression, ValueKind kind, std::string const& description) const;
 
     /// Starts a new destination. The subsequent calls of addAssignment refer to this destination (until endDestination is called).
-    void beginDestination(uint64_t targetLocation, storm::expressions::Expression const& probability);
+    void beginDestination(uint64_t targetLocation, CompiledNumber const& probability);
     /// Assignments have to be added in ascending order of their level.
     void addAssignment(storm::expressions::Variable const& variable, storm::expressions::Expression const& expression, int64_t level = 0);
     /// Adds an assignment to an array element.
@@ -347,6 +383,11 @@ class CompiledModel {
     void createDispatch(ActionEdges& actionEdges);
     void createPrefilter(CompiledEdge& edge, storm::expressions::Expression const& guard);
     void detectAssignmentShape(storm::expressions::Expression const& expression, CompiledAssignment& assignment) const;
+    /// Retrieves the value of a constant Boolean (0 or 1) or integral expression. Returns std::nullopt if there is no such value (e.g. for 5/2).
+    std::optional<int64_t> getIntegralConstant(storm::expressions::Expression const& expression) const;
+    /// Collects the conjuncts of the form "v = c" (or "v" / "!v" for Boolean v) of the given guard as pairs of layout index and value.
+    /// Returns true iff all conjuncts are of this form.
+    bool collectEqualityConjuncts(storm::expressions::Expression const& expression, std::vector<std::pair<uint64_t, int64_t>>& result) const;
 
     std::unique_ptr<StateLayout> layout;
     std::unique_ptr<ExpressionCompiler<Arithmetic>> compiler;

@@ -1,14 +1,12 @@
 #pragma once
 
 #include <limits>
-#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <boost/optional.hpp>
 
 #include "storm/solver/OptimizationDirection.h"
-
-#include "storm/generator/CompressedState.h"
 
 #include "storm/storage/BoostTypes.h"
 #include "storm/storage/SparseMatrix.h"
@@ -26,8 +24,8 @@ class ExplorationInformation {
    public:
     typedef StateType ActionType;
     typedef storm::storage::FlatSet<StateType> StateSet;
-    typedef std::unordered_map<StateType, storm::generator::CompressedState> IdToStateMap;
-    typedef typename IdToStateMap::const_iterator const_iterator;
+    typedef std::unordered_set<StateType> UnexploredStateSet;
+    typedef typename UnexploredStateSet::const_iterator const_iterator;
     typedef std::vector<std::vector<storm::storage::MatrixEntry<StateType, ValueType>>> MatrixType;
 
     ExplorationInformation(ExplorationEnvironment const& env, storm::OptimizationDirection const& direction,
@@ -37,9 +35,9 @@ class ExplorationInformation {
 
     const_iterator unexploredStatesEnd() const;
 
-    void removeUnexploredState(const_iterator it);
+    void removeUnexploredState(StateType const& state);
 
-    void addUnexploredState(StateType const& stateId, storm::generator::CompressedState const& compressedState);
+    void addUnexploredState(StateType const& stateId);
 
     void assignStateToRowGroup(StateType const& state, ActionType const& rowGroup);
 
@@ -113,7 +111,7 @@ class ExplorationInformation {
 
     std::vector<StateType> stateToRowGroupMapping;
     StateType unexploredMarker;
-    IdToStateMap unexploredStates;
+    UnexploredStateSet unexploredStates;
 
     storm::OptimizationDirection optimizationDirection;
     StateSet terminalStates;

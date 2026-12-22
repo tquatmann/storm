@@ -151,7 +151,6 @@ inline uint32_t computeTag(uint64_t const* state, uint64_t hash, bool exactTags,
     return static_cast<uint32_t>(hash >> shift);
 }
 
-
 template<unsigned Words>
 inline bool tagMatches(uint32_t slotTag, uint32_t tag, bool exactTags, StateArena const& arena, uint32_t id, uint64_t const* state, StateSize<Words> size) {
     if (slotTag != tag) {
@@ -184,9 +183,9 @@ inline uint64_t make(uint32_t tag, uint32_t id) {
 constexpr uint64_t MaxNumberOfStates = slot::BusyId;
 
 [[noreturn]] inline void throwTooManyStates(uint64_t limit) {
-    throw storm::exceptions::OutOfRangeException()
-        << "The state space has more than " << limit << " states, which is the maximal number of states supported by the sparse model builder"
-        << (limit == MaxNumberOfStates ? " (state indices are 32 bit)." : " (as configured).");
+    throw storm::exceptions::OutOfRangeException() << "The state space has more than " << limit
+                                                   << " states, which is the maximal number of states supported by the sparse model builder"
+                                                   << (limit == MaxNumberOfStates ? " (state indices are 32 bit)." : " (as configured).");
 }
 
 /// Thrown by threads that wait for another thread that failed. The failing thread reports the actual error.
@@ -625,18 +624,25 @@ class LockFreeStateStorage {
         if (!resizePending.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             return;  // Somebody else is resizing
         }
-        // We are the resizer.
+        // We are the resizer. The capacity does not change until we are done.
+        uint64_t const newCapacity = capacity * 2;
+        std::unique_ptr<std::atomic<uint64_t>[]> newTable;
+        try {
+            newTable.reset(new std::atomic<uint64_t>[newCapacity]);
+        } catch (...) {
+            resizePending.store(false, std::memory_order_release);  // release the threads that wait for the resize
+            throw;
+        }
         gate.unlock_shared();
         gate.lock();
-        uint64_t const newCapacity = capacity * 2;
-        std::unique_ptr<std::atomic<uint64_t>[]> newTable(new std::atomic<uint64_t>[newCapacity]);
         for (uint64_t i = 0; i < newCapacity; ++i) {
             newTable[i].store(slot::Empty, std::memory_order_relaxed);
         }
         uint64_t const m = newCapacity - 1;
         for (uint64_t i = 0; i < capacity; ++i) {
             uint64_t const s = table[i].load(std::memory_order_relaxed);
-            if (s != slot::Empty) {
+            // Slots are only busy at this point if an insertion failed. There is no state in this case (and the exploration is about to be aborted).
+            if (s != slot::Empty && slot::id(s) != slot::BusyId) {
                 uint64_t idx = hashState<Words>(arena.get(slot::id(s)), size) & m;
                 while (newTable[idx].load(std::memory_order_relaxed) != slot::Empty) {
                     idx = (idx + 1) & m;

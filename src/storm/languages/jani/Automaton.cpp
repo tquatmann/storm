@@ -1,5 +1,7 @@
 #include "storm/languages/jani/Automaton.h"
 
+#include <utility>
+
 #include "storm/expressions/ExpressionManager.h"
 #include "storm/languages/jani/Edge.h"
 #include "storm/languages/jani/Location.h"
@@ -37,7 +39,16 @@ Automaton Automaton::clone(storm::expressions::ExpressionManager& manager, std::
     for (auto const& v : allVars) {
         oldToNewVarMap[v] = cloneVariable(manager, v, variablePrefix).getExpression();
     }
-    result.variables.substituteExpressionVariables(oldToNewVarMap);
+    // Copies of variable sets share their variables. The clone needs its own ones and its assignments need to refer to them.
+    VariableSet clonedVariables;
+    std::map<Variable const*, std::reference_wrapper<Variable const>> remapping;
+    for (auto const& variable : std::as_const(result.variables)) {
+        auto clonedVariable = variable.clone();
+        clonedVariable->setExpressionVariable(oldToNewVarMap.at(variable.getExpressionVariable()).getBaseExpression().asVariableExpression().getVariable());
+        remapping.emplace(&variable, clonedVariables.addVariable(*clonedVariable));
+    }
+    result.changeAssignmentVariables(remapping);
+    result.variables = std::move(clonedVariables);
     // When cloning an automaton, keep the transcendental numbers as they are.
     const bool substituteTranscendentalNumbers = false;
     result.substitute(oldToNewVarMap, substituteTranscendentalNumbers);

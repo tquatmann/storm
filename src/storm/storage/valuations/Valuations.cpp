@@ -234,7 +234,7 @@ std::string Valuations::toString(uint64_t const entity, bool const pretty,
             assignments.push_back(pretty ? (var.getName() + "=none") : "none");
         } else if constexpr (std::is_same_v<ValueType, bool>) {
             if (pretty) {
-                assignments.push_back(value ? "" : "!" + var.getName());
+                assignments.push_back((value ? "" : "!") + var.getName());
             } else {
                 assignments.push_back(value ? "true" : "false");
             }
@@ -253,12 +253,17 @@ std::string Valuations::toString(uint64_t const entity, bool const pretty,
 template<typename JsonRationalType>
 storm::json<JsonRationalType> Valuations::toJson(uint64_t const entity, std::optional<std::set<storm::expressions::Variable>> const& selectedVariables) const {
     storm::json<JsonRationalType> result;
-    umbValuations->readCallback<bool, uint64_t, int64_t, double, std::string>(entity, [&selectedVariables, &result](auto, auto const& var, auto&& value) {
-        if (selectedVariables && !selectedVariables->contains(var)) {
-            return;
-        }
-        result[var.getName()] = value;
-    });
+    umbValuations->readCallback<bool, uint64_t, int64_t, double, storm::RationalNumber, std::string>(
+        entity, [&selectedVariables, &result](auto, auto const& var, auto&& value) {
+            if (selectedVariables && !selectedVariables->contains(var)) {
+                return;
+            }
+            if constexpr (std::is_same_v<std::remove_cvref_t<decltype(value)>, storm::RationalNumber>) {
+                result[var.getName()] = storm::utility::convertNumber<JsonRationalType>(value);
+            } else {
+                result[var.getName()] = value;
+            }
+        });
     return result;
 }
 

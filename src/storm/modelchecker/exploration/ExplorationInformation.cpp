@@ -37,14 +37,14 @@ typename ExplorationInformation<StateType, ValueType>::const_iterator Exploratio
 }
 
 template<typename StateType, typename ValueType>
-void ExplorationInformation<StateType, ValueType>::removeUnexploredState(const_iterator it) {
-    unexploredStates.erase(it);
+void ExplorationInformation<StateType, ValueType>::removeUnexploredState(StateType const& state) {
+    unexploredStates.erase(state);
 }
 
 template<typename StateType, typename ValueType>
-void ExplorationInformation<StateType, ValueType>::addUnexploredState(StateType const& stateId, storm::generator::CompressedState const& compressedState) {
+void ExplorationInformation<StateType, ValueType>::addUnexploredState(StateType const& stateId) {
     stateToRowGroupMapping.push_back(unexploredMarker);
-    unexploredStates[stateId] = compressedState;
+    unexploredStates.insert(stateId);
 }
 
 template<typename StateType, typename ValueType>

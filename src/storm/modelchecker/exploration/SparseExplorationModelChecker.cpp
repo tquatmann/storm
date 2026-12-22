@@ -11,8 +11,6 @@
 
 #include "storm/expressions/ExpressionEvaluator.h"
 
-#include "storm/generator/CompressedState.h"
-
 #include "storm/storage/SparseMatrix.h"
 #include "storm/storage/decomposition/MaximalEndComponentDecomposition.h"
 
@@ -159,12 +157,11 @@ bool SparseExplorationModelChecker<ModelType, StateType>::samplePathFromInitialS
             STORM_LOG_TRACE("State was not yet explored.");
 
             // Explore the previously unexplored state.
-            storm::generator::CompressedState const& compressedState = unexploredIt->second;
-            foundTerminalState = exploreState(stateGeneration, currentStateId, compressedState, explorationInformation, bounds, stats);
+            foundTerminalState = exploreState(stateGeneration, currentStateId, explorationInformation, bounds, stats);
             if (foundTerminalState) {
                 STORM_LOG_TRACE("Aborting sampling of path, because a terminal state was reached.");
             }
-            explorationInformation.removeUnexploredState(unexploredIt);
+            explorationInformation.removeUnexploredState(currentStateId);  // Note: exploring the state might have invalidated the iterator
         } else {
             // If the state was already explored, we check whether it is a terminal state or not.
             if (explorationInformation.isTerminal(currentStateId)) {
@@ -206,7 +203,6 @@ bool SparseExplorationModelChecker<ModelType, StateType>::samplePathFromInitialS
 
 template<typename ModelType, typename StateType>
 bool SparseExplorationModelChecker<ModelType, StateType>::exploreState(StateGeneration<StateType, ValueType>& stateGeneration, StateType const& currentStateId,
-                                                                       storm::generator::CompressedState const& currentState,
                                                                        ExplorationInformation<StateType, ValueType>& explorationInformation,
                                                                        Bounds<StateType, ValueType>& bounds, Statistics<StateType, ValueType>& stats) const {
     bool isTerminalState = false;
@@ -224,7 +220,7 @@ bool SparseExplorationModelChecker<ModelType, StateType>::exploreState(StateGene
 
     // Before generating the behavior of the state, we need to determine whether it's a target state that
     // does not need to be expanded.
-    stateGeneration.load(currentState);
+    stateGeneration.load(currentStateId);
     if (stateGeneration.isTargetState()) {
         ++stats.numberOfTargetStates;
         isTargetState = true;

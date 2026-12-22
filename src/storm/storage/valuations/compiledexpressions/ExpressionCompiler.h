@@ -4,9 +4,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "storm/expressions/Expression.h"
 #include "storm/storage/valuations/compiledexpressions/ExpressionCode.h"
 #include "storm/storage/valuations/compiledexpressions/PackedLayout.h"
-#include "storm/expressions/Expression.h"
 
 namespace storm::expressions {
 class BaseExpression;
@@ -46,7 +46,8 @@ class UnpackedVariables {
  * - "/" is always a real division (also for integer operands).
  * - "%" computes the Euclidean remainder. Storm encodes x % y as ite(x >= 0, x mod y, (x mod y) + y) (PRISM semantics); this pattern is
  *   recognized and replaced by a Euclidean remainder.
- * - Integer arithmetic is exact or fails (overflow detection in default mode).
+ * - Integer arithmetic is exact or fails (overflow detection in default mode). This includes powers of integers if the exponent is known to be
+ *   non-negative and if the result is not converted to a real anyway. Other powers are computed on reals.
  * - Reading an optional variable that has no value is an error.
  * - Reals that are used where integers are required (e.g. assigned to integer variables) must be integral.
  */
@@ -77,13 +78,17 @@ class ExpressionCompiler {
         bool isConstant;
     };
 
-    Result gen(storm::expressions::BaseExpression const& expression);
+    /// Generates code for the given expression.
+    /// @param realContext If true, the result will be converted to a real anyway. Integer powers may then be computed with floating point numbers.
+    Result gen(storm::expressions::BaseExpression const& expression, bool realContext = false);
     Result genLoad(PackedVariable const& variable);
-    Result genBinaryNumerical(storm::expressions::BaseExpression const& expression);
+    Result genBinaryNumerical(storm::expressions::BaseExpression const& expression, bool realContext);
     Result genRelation(storm::expressions::BaseExpression const& expression);
-    Result genIte(storm::expressions::BaseExpression const& expression);
+    Result genIte(storm::expressions::BaseExpression const& expression, bool realContext);
     std::optional<Result> tryGenEuclideanModulo(storm::expressions::BaseExpression const& expression);
     std::optional<Result> tryGenVarConstComparison(storm::expressions::BaseExpression const& expression);
+    /// Conservative check whether the value of an integer expression is always non-negative.
+    bool isNonNegativeInteger(storm::expressions::BaseExpression const& expression) const;
     void coerce(Result& r, ValueKind target);
     Result foldIfConstant(uint32_t start, Result r);
     void optimize(uint32_t start);

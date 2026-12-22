@@ -310,8 +310,14 @@ Expression operator%(Expression const& first, Expression const& second) {
         first.getBaseExpression().getManager(), first.getType().modulo(second.getType()), first.getBaseExpressionPointer(), second.getBaseExpressionPointer(),
         BinaryNumericalFunctionExpression::OperatorType::Modulo)));
 
-    // Deal with negative `first` in accordance with Prism
-    return storm::expressions::ite(first >= 0, remainder, remainder + second);
+    // The remainder has the same sign as `first`. In accordance with PRISM and JANI, the result shall be the (non-negative) Euclidean remainder.
+    Expression absoluteSecond;
+    if (second.getBaseExpression().isIntegerLiteralExpression()) {
+        absoluteSecond = second.getManager().integer(std::abs(second.evaluateAsInt()));
+    } else {
+        absoluteSecond = storm::expressions::abs(second);
+    }
+    return storm::expressions::ite(remainder >= remainder.getManager().integer(0), remainder, remainder + absoluteSecond);
 }
 
 Expression operator&&(Expression const& first, Expression const& second) {
@@ -484,12 +490,12 @@ Expression abs(Expression const& first) {
 
 Expression sign(Expression const& first) {
     STORM_LOG_THROW(first.hasNumericalType(), storm::exceptions::InvalidTypeException, "Sign is only defined for numerical operands.");
-    return ite(first > 0, first.getManager().integer(1), ite(first < 0, first.getManager().integer(0), first.getManager().integer(0)));
+    return ite(first > 0, first.getManager().integer(1), ite(first < 0, first.getManager().integer(-1), first.getManager().integer(0)));
 }
 
 Expression truncate(Expression const& first) {
     STORM_LOG_THROW(first.hasNumericalType(), storm::exceptions::InvalidTypeException, "Truncate is only defined for numerical operands.");
-    return ite(first < 0, floor(first), ceil(first));
+    return ite(first < 0, ceil(first), floor(first));
 }
 
 Expression atLeastOneOf(std::vector<Expression> const& expressions) {

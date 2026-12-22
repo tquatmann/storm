@@ -1,6 +1,8 @@
 #include "storm-config.h"
 #include "test/storm_gtest.h"
 
+#include <algorithm>
+
 #include "storm-parsers/api/model_descriptions.h"
 #include "storm-parsers/api/properties.h"
 #include "storm-parsers/parser/PrismParser.h"
@@ -12,8 +14,8 @@
 #include "storm/transformer/MakePOMDPCanonic.h"
 
 // TODO
-// These tests depend on the interpretation of action and observation numbers and those may change.
-// A more robust test would take the high-level actions and observations and track on those.
+// These tests depend on the interpretation of action numbers and those may change.
+// A more robust test would take the high-level actions and track on those.
 
 TEST(BeliefSupportTracking, Maze) {
 #ifndef STORM_HAVE_SMT_SOLVER
@@ -29,23 +31,45 @@ TEST(BeliefSupportTracking, Maze) {
 
     storm::generator::BeliefSupportTracker<double> tracker(*pomdp);
     EXPECT_EQ(pomdp->getInitialStates(), tracker.getCurrentBeliefSupport());
-    tracker.track(0, 0);
+
+    // Find the relevant observations as their numbering is up to the builder.
+    // The six states of the corridors are the only ones that have the same observation as five other states.
+    std::vector<uint64_t> statesPerObservation(pomdp->getNrObservations(), 0);
+    for (uint64_t state = 0; state < pomdp->getNumberOfStates(); ++state) {
+        ++statesPerObservation[pomdp->getObservation(state)];
+    }
+    uint64_t const corridor = std::find(statesPerObservation.begin(), statesPerObservation.end(), 6ul) - statesPerObservation.begin();
+    ASSERT_LT(corridor, pomdp->getNrObservations());
+    // Going north (action 2) from the northern end of a corridor leads to a state with a unique observation.
+    uint64_t northOfCorridor = corridor;
+    for (uint64_t state = 0; state < pomdp->getNumberOfStates() && northOfCorridor == corridor; ++state) {
+        if (pomdp->getObservation(state) == corridor) {
+            for (auto const& successor : pomdp->getTransitionMatrix().getRow(state, 2)) {
+                if (pomdp->getObservation(successor.getColumn()) != corridor) {
+                    northOfCorridor = pomdp->getObservation(successor.getColumn());
+                }
+            }
+        }
+    }
+    ASSERT_NE(corridor, northOfCorridor);
+
+    tracker.track(0, corridor);
     auto beliefsup = tracker.getCurrentBeliefSupport();
     EXPECT_EQ(6ul, beliefsup.getNumberOfSetBits());
-    tracker.track(0, 0);
+    tracker.track(0, corridor);
     EXPECT_EQ(beliefsup, tracker.getCurrentBeliefSupport());
-    tracker.track(0, 1);
+    tracker.track(0, northOfCorridor);
     EXPECT_TRUE(tracker.getCurrentBeliefSupport().empty());
     tracker.reset();
     EXPECT_EQ(pomdp->getInitialStates(), tracker.getCurrentBeliefSupport());
-    tracker.track(0, 0);
+    tracker.track(0, corridor);
     EXPECT_EQ(beliefsup, tracker.getCurrentBeliefSupport());
-    tracker.track(1, 0);
+    tracker.track(1, corridor);
     EXPECT_EQ(beliefsup, tracker.getCurrentBeliefSupport());
-    tracker.track(2, 1);
+    tracker.track(2, northOfCorridor);
     EXPECT_EQ(1ul, tracker.getCurrentBeliefSupport().getNumberOfSetBits());
-    tracker.track(3, 0);
+    tracker.track(3, corridor);
     EXPECT_EQ(1ul, tracker.getCurrentBeliefSupport().getNumberOfSetBits());
-    tracker.track(3, 0);
+    tracker.track(3, corridor);
     EXPECT_EQ(2ul, tracker.getCurrentBeliefSupport().getNumberOfSetBits());
 }

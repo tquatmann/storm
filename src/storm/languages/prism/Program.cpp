@@ -1829,6 +1829,20 @@ void Program::checkValidity(Program::ValidityCheckLevel lvl) const {
     }
 }
 
+/// Checks whether the initial value of the variable violates its bounds. Only considers values that are known, i.e., that do not depend on undefined constants.
+bool isKnownToBeOutOfBounds(IntegerVariable const& variable) {
+    auto const initialValue = variable.getInitialValueExpression().simplify();
+    if (!initialValue.isLiteral()) {
+        return false;
+    }
+    auto violates = [&initialValue](storm::expressions::Expression const& boundExpression, bool isLower) {
+        auto const bound = boundExpression.simplify();
+        return bound.isLiteral() && (isLower ? initialValue.evaluateAsInt() < bound.evaluateAsInt() : initialValue.evaluateAsInt() > bound.evaluateAsInt());
+    };
+    return (variable.hasLowerBoundExpression() && violates(variable.getLowerBoundExpression(), true)) ||
+           (variable.hasUpperBoundExpression() && violates(variable.getUpperBoundExpression(), false));
+}
+
 Program Program::simplify() {
     // Start by substituting the constants, because this will potentially erase some commands or even actions.
     Program substitutedProgram = this->substituteConstantsFormulas();
@@ -1905,7 +1919,8 @@ Program Program::simplify() {
         }
         for (auto const& variable : module.getIntegerVariables()) {
             if (integerVars.find(variable.getExpressionVariable()) != integerVars.end()) {
-                if (variable.hasInitialValue()) {
+                // Keep variables with an invalid initial value so that the error can still be reported when building the model.
+                if (variable.hasInitialValue() && !isKnownToBeOutOfBounds(variable)) {
                     newConstants.emplace_back(variable.getExpressionVariable(), variable.getInitialValueExpression());
                 } else {
                     newIntegerVars.push_back(variable);

@@ -155,9 +155,13 @@ VariableInformation::VariableInformation(storm::prism::Program const& program, u
                                     << oblab
                                     << " is not supported since a formula with the same name is already known and its expression has a different type.");
             } else {
-                // There is already a known variable with the same name as the observation label. The only case we accept is a declaration of the form
-                // `observable "x" = x;`
-                STORM_LOG_THROW(obPredicate.isVariable() && obPredicate.getBaseExpression().asVariableExpression().getVariable() == obVar,
+                // There is already a known variable with the same name as the observation label.
+                // If it is a variable of the program, the only case we accept is a declaration of the form `observable "x" = x;`
+                // Otherwise, the name is not used for a different purpose (e.g. since the same program has been built before or since the variable `x` was
+                // replaced by a constant).
+                bool const isProgramVariable = program.getAllExpressionVariables(false).contains(obVar);
+                STORM_LOG_THROW(isProgramVariable ? (obPredicate.isVariable() && obPredicate.getBaseExpression().asVariableExpression().getVariable() == obVar)
+                                                  : obPredicate.getType() == obVar.getType(),
                                 storm::exceptions::NotSupportedException,
                                 "Observation valuations for '" << oblab << " is not supported since a variable '" << oblab.getName()
                                                                << "' is already known and the expression '" << oblab.getStatePredicateExpression()

@@ -200,6 +200,7 @@ void unpackIntoValuations(CompressedState const& entityEncoding, uint64_t const 
             int64_t const labelValue = entityEncoding.getAsInt(labelEncodingStart, 64);
             valuations.writeCallback<false, false, bool, int64_t>(entityIndex, observationLabel.variable,
                                                                   [labelValue](auto, auto, auto& value) { value = labelValue; });
+            labelEncodingStart += 64;
         }
     }
 }

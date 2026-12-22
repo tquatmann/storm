@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -8,6 +9,8 @@
 
 #include "storm/builder/BuilderOptions.h"
 #include "storm/builder/ExplorationOrder.h"
+#include "storm/builder/sparsemodel/StateLookup.h"
+#include "storm/expressions/SimpleValuation.h"
 #include "storm/languages/SymbolicModelDescription.h"
 #include "storm/models/sparse/Model.h"
 
@@ -39,8 +42,10 @@ struct SparseModelBuilderSettings {
     ExplorationOrder explorationOrder{ExplorationOrder::Bfs};
     std::optional<uint64_t> explorationStateLimit;
     bool fixDeadlocks{true};
+    /// If true, SparseModelBuilder::exportStateLookup() is available after building the model.
+    bool buildStateLookup{false};
     /// If true, all computations during model building use integers and rational numbers of arbitrary precision (pedantic mode). The results are only
-    /// converted to the value type of the model at the very end. This is always the case if the value type is storm::RationalNumber.
+    /// converted to the value type of the model at the very end. This is always the case if the value type is not based on floating point numbers.
     bool exactArithmetic{false};
     /// Print timing and memory statistics.
     bool printStatistics{false};
@@ -74,15 +79,27 @@ struct SparseModelBuilderStatistics {
  * space exploration (see sparsemodel::CompiledModel). Exploration can use multiple threads.
  *
  * By default, expressions are evaluated using 64-bit integers (with overflow detection) and doubles.
- * If the ValueType is storm::RationalNumber or if SparseModelBuilderSettings::exactArithmetic is set, numbers of arbitrary precision are used.
+ * If the ValueType is not based on doubles or if SparseModelBuilderSettings::exactArithmetic is set, numbers of arbitrary precision are used.
+ *
+ * If the ValueType is storm::RationalFunction, the model may have undefined constants (parameters) in probabilities, rates, and rewards. Such models
+ * are always built with a single thread. If the ValueType is an interval, the probabilities and rates of PRISM models may be intervals.
  *
  * Supported model types are DTMCs, CTMCs, MDPs, and Markov automata as well as POMDPs and SMGs (PRISM only).
  */
 template<typename ValueType>
 class SparseModelBuilder {
    public:
+    /*!
+     * Restricts the choices that are considered in a state: Given the values of the state variables and the index of an action (in the PRISM program or
+     * JANI model), returns true iff choices with this action shall be built. Only called for actions that are enabled in the state.
+     */
+    using ActionMask = std::function<bool(storm::expressions::SimpleValuation const&, uint64_t)>;
+
     SparseModelBuilder(storm::languages::SymbolicModelDescription const& model, BuilderOptions const& options,
                        SparseModelBuilderSettings const& settings = SparseModelBuilderSettings());
+
+    /// Sets a function that restricts the actions. Implies that the model is built with a single thread.
+    void setActionMask(ActionMask const& mask);
 
     std::shared_ptr<storm::models::sparse::Model<ValueType>> build();
 
@@ -90,16 +107,22 @@ class SparseModelBuilder {
         return statistics;
     }
 
+    /// Retrieves an object that finds the states with given variable values. Requires that a model was built with
+    /// SparseModelBuilderSettings::buildStateLookup.
+    std::shared_ptr<sparsemodel::StateLookup const> exportStateLookup() const;
+
     /// Quick check whether the builder supports the given model (over-approximation).
     static bool canHandle(storm::languages::SymbolicModelDescription const& model);
 
    private:
-    template<typename Arithmetic>
+    template<typename Arithmetic, typename Number>
     std::shared_ptr<storm::models::sparse::Model<ValueType>> buildWithArithmetic();
 
     storm::languages::SymbolicModelDescription model;
     BuilderOptions options;
     SparseModelBuilderSettings settings;
+    ActionMask actionMask;
+    std::shared_ptr<sparsemodel::StateLookup const> stateLookup;
     SparseModelBuilderStatistics statistics;
 };
 

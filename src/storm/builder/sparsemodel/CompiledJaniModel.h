@@ -12,7 +12,7 @@ namespace storm::builder::sparsemodel {
 template<typename Arithmetic>
 class CompiledJaniModel : public CompiledModel<Arithmetic> {
    public:
-    CompiledJaniModel(storm::jani::Model const& model, storm::builder::BuilderOptions const& options);
+    CompiledJaniModel(storm::jani::Model const& model, storm::builder::BuilderOptions const& options, NumberDomain numberDomain = NumberDomain::Reals);
 
     storm::expressions::ExpressionManager& getManager() const override;
     std::string const& getActionName(uint64_t actionIndex) const override;
@@ -29,6 +29,8 @@ class CompiledJaniModel : public CompiledModel<Arithmetic> {
    private:
     void preprocess(storm::jani::Model const& originalModel);
     void createLayoutAndTransientVariables(storm::builder::BuilderOptions const& options);
+    /// Determines the transient variables whose values depend on parameters
+    void findParametricTransientVariables();
     void createInitialStateInformation();
     void compileAutomata();
     struct ArrayAccess {

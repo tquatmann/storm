@@ -183,13 +183,16 @@ std::shared_ptr<BaseExpression const> BinaryNumericalFunctionExpression::simplif
                     }
                     break;
                 case OperatorType::Modulo:
-                    newValue = firstOperandEvaluation % secondOperandEvaluation;
+                    // Do not simplify divisions by zero. They are only an error if the expression is actually evaluated.
+                    if (secondOperandEvaluation != 0) {
+                        newValue = firstOperandEvaluation % secondOperandEvaluation;
+                    }
                     break;
                 case OperatorType::Logarithm:
                     // Do not simplify as it is not clear how a non-integer result should be treated.
                     break;
                 case OperatorType::Divide:
-                    if (firstOperandEvaluation % secondOperandEvaluation == 0) {
+                    if (secondOperandEvaluation != 0 && firstOperandEvaluation % secondOperandEvaluation == 0) {
                         // Only simplify if there is no remainder, because otherwise it is not clear whether we want integer division or floating point
                         // division. Otherwise, we note that the type of this expression could change due to simplifications (which might or might not be
                         // expected)
@@ -221,17 +224,21 @@ std::shared_ptr<BaseExpression const> BinaryNumericalFunctionExpression::simplif
                     newValue = std::max(firstOperandEvaluation, secondOperandEvaluation);
                     break;
                 case OperatorType::Divide:
-                    newValue = firstOperandEvaluation / secondOperandEvaluation;
+                    if (!storm::utility::isZero(secondOperandEvaluation)) {
+                        newValue = firstOperandEvaluation / secondOperandEvaluation;
+                    }
                     break;
                 case OperatorType::Power: {
-                    if (storm::utility::isInteger(secondOperandEvaluation)) {
+                    if (storm::utility::isInteger(secondOperandEvaluation) &&
+                        (secondOperandEvaluation >= storm::utility::zero<storm::RationalNumber>() || !storm::utility::isZero(firstOperandEvaluation))) {
                         auto exponent = storm::utility::convertNumber<int_fast64_t>(secondOperandEvaluation);
                         newValue = storm::utility::pow(firstOperandEvaluation, exponent);
                     }
                     break;
                 }
                 case OperatorType::Modulo: {
-                    if (storm::utility::isInteger(firstOperandEvaluation) && storm::utility::isInteger(secondOperandEvaluation)) {
+                    if (storm::utility::isInteger(firstOperandEvaluation) && storm::utility::isInteger(secondOperandEvaluation) &&
+                        !storm::utility::isZero(secondOperandEvaluation)) {
                         newValue = storm::utility::mod(storm::utility::numerator(firstOperandEvaluation), storm::utility::numerator(secondOperandEvaluation));
                     }
                     break;

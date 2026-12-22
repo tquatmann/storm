@@ -29,7 +29,7 @@ enum class Op : uint8_t {
     PushReal,         // push imm.d (DefaultArithmetic) or realPool[a] (ExactArithmetic)
     LoadVar,          // push imm.i + ((words[a] >> shift) & mask)
     LoadVarStraddle,  // same, but the variable spans words[a] and words[a+1]
-    LoadUnpacked,    // push unpackedValues[a]
+    LoadUnpacked,     // push unpackedValues[a]
     // Loads for the less common encodings. The variable has 'offset' bits and may span words[a] and words[a+1].
     LoadVarChecked,  // unsigned integer where imm.i + bits might exceed 64-bit integers (which is an error in DefaultArithmetic)
     LoadVarSigned,   // two's complement integer plus imm.i (with overflow check)
@@ -39,13 +39,13 @@ enum class Op : uint8_t {
     RequirePresent,  // fails if the bit at position 'shift' of words[a] is not set. imm.i is the index of the variable's name in optionalVariableNames
     IntToReal,
     IntToRealSecond,  // converts the element below the top
-    RealToIntExact,  // converts a real to int and fails if the value is not integral
+    RealToIntExact,   // converts a real to int and fails if the value is not integral
     Pop,
     Nop,
-    Jump,              // pc = a
-    JumpIfFalsePop,    // if (!top) pc = a; pop
-    JumpIfFalseKeep,   // if (!top) pc = a (keep top); else pop
-    JumpIfTrueKeep,    // if (top) pc = a (keep top); else pop
+    Jump,             // pc = a
+    JumpIfFalsePop,   // if (!top) pc = a; pop
+    JumpIfFalseKeep,  // if (!top) pc = a (keep top); else pop
+    JumpIfTrueKeep,   // if (top) pc = a (keep top); else pop
     Not,
     Xor,
     NegI,
@@ -54,7 +54,6 @@ enum class Op : uint8_t {
     MulI,
     MinI,
     MaxI,
-    ModI,   // truncated remainder (C++ semantics; Storm's raw modulo)
     EModI,  // Euclidean remainder
     NegR,
     AddR,
@@ -64,9 +63,9 @@ enum class Op : uint8_t {
     MinR,
     MaxR,
     PowR,
+    PowI,     // integer power with a non-negative exponent
     SquareR,  // pops the (constant) exponent 2 and squares the operand; exactly the same result as pow(x, 2)
     LogR,
-    ModR,
     EModR,
     Floor,  // real -> int
     Ceil,   // real -> int
@@ -104,7 +103,7 @@ enum class Op : uint8_t {
     AddRImm,      // top + imm.d
     SubRImm,      // top - imm.d
     MulRImm,      // top * imm.d
-    DivRImm,      // top / imm.d (imm.d != 0)
+    DivRImm,      // top / imm.d
     RSubRImm,     // imm.d - top
     RDivRImm,     // imm.d / top
     // VarXxConst; JumpIfFalseKeep: if the comparison fails, push false and pc += offset. Otherwise, continue without pushing.
@@ -191,6 +190,10 @@ inline storm::RationalNumber rationalFromInt(int64_t v) {
     }
 }
 
+/// Retrieves the double that is closest to the given number. In contrast, storm::utility::convertNumber rounds towards zero if GMP is used (so that, e.g.,
+/// 1/5 does not become 0.2).
+double toNearestDouble(storm::RationalNumber const& value);
+
 /*!
  * Exact (pedantic) arithmetic: all numerical values are arbitrary precision rationals (integers are rationals with denominator one).
  */
@@ -211,7 +214,8 @@ struct ExactArithmetic {
     static bool toBool(Value const& v) {
         return !carl::isZero(v);
     }
-    static int64_t toInt(Value const& v);  // throws if not an integer or if not representable
+    static int64_t toInt(Value const& v);   // throws if not an integer or if not representable
+    static bool fitsInt64(Value const& v);  // true iff toInt succeeds
     static Real const& toReal(Value const& v) {
         return v;
     }
@@ -340,7 +344,7 @@ class CompiledExpressionEvaluator {
 #define INSTRUCTION(name) L_##name:
 #define EXECUTE_CURRENT goto* labels[static_cast<uint8_t>(pc->op)]
 #define EXECUTE_NEXT \
-    ++pc;       \
+    ++pc;            \
     EXECUTE_CURRENT
 #define DISPATCH_BEGIN EXECUTE_CURRENT;
 #define DISPATCH_END
@@ -348,20 +352,25 @@ class CompiledExpressionEvaluator {
 #define INSTRUCTION(name) case Op::name:
 #define EXECUTE_CURRENT continue
 #define EXECUTE_NEXT \
-    ++pc;       \
+    ++pc;            \
     continue
 #define DISPATCH_BEGIN \
-    while (true) {        \
+    while (true) {     \
         switch (pc->op) {
-#define DISPATCH_END \
-    default:            \
+#define DISPATCH_END                                \
+    default:                                        \
         STORM_LOG_ASSERT(false, "Invalid opcode."); \
-        return;         \
-        }               \
+        return;                                     \
+        }                                           \
         }
 #endif
 
 namespace detail {
+[[noreturn]] void throwOverflow(char const* op, int64_t a, int64_t b);
+[[noreturn]] void throwMissingValue(std::string const& variableName);
+[[noreturn]] void throwExceedsInt64();
+[[noreturn]] void throwNotIntegral(double value);
+
 inline int64_t euclideanModulo(int64_t a, int64_t b) {
     if (b == 0) {
         throwEvaluationError("Modulo by zero.");
@@ -371,18 +380,28 @@ inline int64_t euclideanModulo(int64_t a, int64_t b) {
     }
     int64_t r = a % b;
     if (r < 0) {
-        r += (b < 0) ? -b : b;
+        r = (b < 0) ? r - b : r + b;
     }
     return r;
 }
-inline int64_t truncatedModulo(int64_t a, int64_t b) {
-    if (b == 0) {
-        throwEvaluationError("Modulo by zero.");
+/// Computes base^exponent. Fails if the result does not fit into 64 bits.
+inline int64_t integerPower(int64_t base, int64_t exponent) {
+    if (exponent < 0) {
+        throwEvaluationError("Integer power with a negative exponent.");
     }
-    if (b == -1) {
-        return 0;
+    int64_t result = 1;
+    int64_t factor = base;
+    for (int64_t e = exponent; e != 0;) {
+        if ((e & 1) != 0 && __builtin_mul_overflow(result, factor, &result)) {
+            throwOverflow("^", base, exponent);
+        }
+        e >>= 1;
+        // If the square of the factor is needed at all, its overflow implies an overflow of the result.
+        if (e != 0 && __builtin_mul_overflow(factor, factor, &factor)) {
+            throwOverflow("^", base, exponent);
+        }
     }
-    return a % b;
+    return result;
 }
 inline double euclideanModulo(double a, double b) {
     double r = std::fmod(a, b);
@@ -393,12 +412,20 @@ inline double euclideanModulo(double a, double b) {
 }
 /*!
  * Converts a real to an integer. Reals are not assignable to integers, so the value must be integral. As floating point computations
- * are inexact, values that are within a small relative distance of an integer are rounded (e.g. 30.000000000001 -> 30).
+ * are inexact, values that are very close to an integer are rounded (e.g. 30.000000000001 -> 30). The tolerance is relative to the size of the
+ * value but at most 10^-6 (or two units in the last place).
  */
 inline int64_t realToIntExact(double d) {
     double const rounded = std::nearbyint(d);
-    if (!(rounded >= -9223372036854775808.0 && rounded < 9223372036854775808.0) || std::abs(d - rounded) > 1e-9 * std::max(1.0, std::abs(d))) {
-        throwEvaluationError("The real value " + std::to_string(d) + " is used where an integer is required but it is not integral.");
+    bool ok = rounded >= -9223372036854775808.0 && rounded < 9223372036854775808.0;  // false for NaN
+    if (ok && d != rounded) {
+        double const absolute = std::abs(d);
+        double const twoUlps = 2.0 * (std::nextafter(absolute, std::numeric_limits<double>::infinity()) - absolute);
+        double const tolerance = std::min(0.1, std::max(twoUlps, std::min(1e-6, 1e-9 * std::max(1.0, absolute))));
+        ok = std::abs(d - rounded) <= tolerance;
+    }
+    if (!ok) {
+        throwNotIntegral(d);
     }
     return static_cast<int64_t>(rounded);
 }
@@ -408,9 +435,6 @@ inline int64_t floorToInt(double d) {
 inline int64_t ceilToInt(double d) {
     return realToIntExact(std::ceil(d));
 }
-[[noreturn]] void throwOverflow(char const* op, int64_t a, int64_t b);
-[[noreturn]] void throwMissingValue(std::string const& variableName);
-[[noreturn]] void throwExceedsInt64();
 
 using Int128 = __int128;
 /// Reads the bits of the variable that is loaded by the given instruction
@@ -442,518 +466,512 @@ inline void CompiledExpressionEvaluator<DefaultArithmetic>::run(uint32_t start, 
 #if STORM_COMPILED_EXPRESSIONS_THREADED_DISPATCH
     // Threaded dispatch: every instruction handler jumps directly to the handler of the next instruction (one indirect branch per handler
     // instead of a single shared one, which is much easier to predict).
-    static void* const labels[] = {
-        &&L_PushInt,
-        &&L_PushReal,
-        &&L_LoadVar,
-        &&L_LoadVarStraddle,
-        &&L_LoadUnpacked,
-        &&L_LoadVarChecked,
-        &&L_LoadVarSigned,
-        &&L_LoadVarDouble,
-        &&L_LoadVarWide,
-        &&L_RequirePresent,
-        &&L_IntToReal,
-        &&L_IntToRealSecond,
-        &&L_RealToIntExact,
-        &&L_Pop,
-        &&L_Nop,
-        &&L_Jump,
-        &&L_JumpIfFalsePop,
-        &&L_JumpIfFalseKeep,
-        &&L_JumpIfTrueKeep,
-        &&L_Not,
-        &&L_Xor,
-        &&L_NegI,
-        &&L_AddI,
-        &&L_SubI,
-        &&L_MulI,
-        &&L_MinI,
-        &&L_MaxI,
-        &&L_ModI,
-        &&L_EModI,
-        &&L_NegR,
-        &&L_AddR,
-        &&L_SubR,
-        &&L_MulR,
-        &&L_DivR,
-        &&L_MinR,
-        &&L_MaxR,
-        &&L_PowR,
-        &&L_SquareR,
-        &&L_LogR,
-        &&L_ModR,
-        &&L_EModR,
-        &&L_Floor,
-        &&L_Ceil,
-        &&L_Sin,
-        &&L_Cos,
-        &&L_EqI,
-        &&L_NeI,
-        &&L_LtI,
-        &&L_LeI,
-        &&L_GtI,
-        &&L_GeI,
-        &&L_EqR,
-        &&L_NeR,
-        &&L_LtR,
-        &&L_LeR,
-        &&L_GtR,
-        &&L_GeR,
-        &&L_AtLeastOne,
-        &&L_AtMostOne,
-        &&L_ExactlyOne,
-        &&L_VarEqConst,
-        &&L_VarNeConst,
-        &&L_VarLtConst,
-        &&L_VarLeConst,
-        &&L_VarGtConst,
-        &&L_VarGeConst,
-        &&L_LoadVarReal,
-        &&L_Square,
-        &&L_AddIImm,
-        &&L_SubIImm,
-        &&L_MulIImm,
-        &&L_RSubIImm,
-        &&L_AddRImm,
-        &&L_SubRImm,
-        &&L_MulRImm,
-        &&L_DivRImm,
-        &&L_RSubRImm,
-        &&L_RDivRImm,
-        &&L_VarEqConstJF,
-        &&L_VarNeConstJF,
-        &&L_VarLtConstJF,
-        &&L_VarLeConstJF,
-        &&L_VarGtConstJF,
-        &&L_VarGeConstJF,
-        &&L_VarEqConstJFPop,
-        &&L_VarNeConstJFPop,
-        &&L_VarLtConstJFPop,
-        &&L_VarLeConstJFPop,
-        &&L_VarGtConstJFPop,
-        &&L_VarGeConstJFPop,
-        &&L_LoadVarRet,
-        &&L_LoadUnpackedRet,
-        &&L_VarEqConstRet,
-        &&L_VarNeConstRet,
-        &&L_VarLtConstRet,
-        &&L_VarLeConstRet,
-        &&L_VarGtConstRet,
-        &&L_VarGeConstRet,
-        &&L_Ret};
+    static void* const labels[] = {&&L_PushInt,
+                                   &&L_PushReal,
+                                   &&L_LoadVar,
+                                   &&L_LoadVarStraddle,
+                                   &&L_LoadUnpacked,
+                                   &&L_LoadVarChecked,
+                                   &&L_LoadVarSigned,
+                                   &&L_LoadVarDouble,
+                                   &&L_LoadVarWide,
+                                   &&L_RequirePresent,
+                                   &&L_IntToReal,
+                                   &&L_IntToRealSecond,
+                                   &&L_RealToIntExact,
+                                   &&L_Pop,
+                                   &&L_Nop,
+                                   &&L_Jump,
+                                   &&L_JumpIfFalsePop,
+                                   &&L_JumpIfFalseKeep,
+                                   &&L_JumpIfTrueKeep,
+                                   &&L_Not,
+                                   &&L_Xor,
+                                   &&L_NegI,
+                                   &&L_AddI,
+                                   &&L_SubI,
+                                   &&L_MulI,
+                                   &&L_MinI,
+                                   &&L_MaxI,
+                                   &&L_EModI,
+                                   &&L_NegR,
+                                   &&L_AddR,
+                                   &&L_SubR,
+                                   &&L_MulR,
+                                   &&L_DivR,
+                                   &&L_MinR,
+                                   &&L_MaxR,
+                                   &&L_PowR,
+                                   &&L_PowI,
+                                   &&L_SquareR,
+                                   &&L_LogR,
+                                   &&L_EModR,
+                                   &&L_Floor,
+                                   &&L_Ceil,
+                                   &&L_Sin,
+                                   &&L_Cos,
+                                   &&L_EqI,
+                                   &&L_NeI,
+                                   &&L_LtI,
+                                   &&L_LeI,
+                                   &&L_GtI,
+                                   &&L_GeI,
+                                   &&L_EqR,
+                                   &&L_NeR,
+                                   &&L_LtR,
+                                   &&L_LeR,
+                                   &&L_GtR,
+                                   &&L_GeR,
+                                   &&L_AtLeastOne,
+                                   &&L_AtMostOne,
+                                   &&L_ExactlyOne,
+                                   &&L_VarEqConst,
+                                   &&L_VarNeConst,
+                                   &&L_VarLtConst,
+                                   &&L_VarLeConst,
+                                   &&L_VarGtConst,
+                                   &&L_VarGeConst,
+                                   &&L_LoadVarReal,
+                                   &&L_Square,
+                                   &&L_AddIImm,
+                                   &&L_SubIImm,
+                                   &&L_MulIImm,
+                                   &&L_RSubIImm,
+                                   &&L_AddRImm,
+                                   &&L_SubRImm,
+                                   &&L_MulRImm,
+                                   &&L_DivRImm,
+                                   &&L_RSubRImm,
+                                   &&L_RDivRImm,
+                                   &&L_VarEqConstJF,
+                                   &&L_VarNeConstJF,
+                                   &&L_VarLtConstJF,
+                                   &&L_VarLeConstJF,
+                                   &&L_VarGtConstJF,
+                                   &&L_VarGeConstJF,
+                                   &&L_VarEqConstJFPop,
+                                   &&L_VarNeConstJFPop,
+                                   &&L_VarLtConstJFPop,
+                                   &&L_VarLeConstJFPop,
+                                   &&L_VarGtConstJFPop,
+                                   &&L_VarGeConstJFPop,
+                                   &&L_LoadVarRet,
+                                   &&L_LoadUnpackedRet,
+                                   &&L_VarEqConstRet,
+                                   &&L_VarNeConstRet,
+                                   &&L_VarLtConstRet,
+                                   &&L_VarLeConstRet,
+                                   &&L_VarGtConstRet,
+                                   &&L_VarGeConstRet,
+                                   &&L_Ret};
     static_assert(sizeof(labels) / sizeof(labels[0]) == static_cast<size_t>(Op::NumOps), "Label table does not match the opcodes.");
 #endif
     DISPATCH_BEGIN
-            INSTRUCTION(PushInt)
-                (++sp)->i = pc->imm.i;
-                EXECUTE_NEXT;
-            INSTRUCTION(PushReal)
-                (++sp)->d = pc->imm.d;
-                EXECUTE_NEXT;
-            INSTRUCTION(LoadVar)
-                (++sp)->i = static_cast<int64_t>(((words[pc->a] >> pc->shift) & pc->mask) + static_cast<uint64_t>(pc->imm.i));
-                EXECUTE_NEXT;
-            INSTRUCTION(LoadVarStraddle) {
-                uint64_t raw = (words[pc->a] >> pc->shift) | (words[pc->a + 1] << (64 - pc->shift));
-                (++sp)->i = static_cast<int64_t>((raw & pc->mask) + static_cast<uint64_t>(pc->imm.i));
-                EXECUTE_NEXT;
-            }
-            INSTRUCTION(LoadUnpacked)
-                *(++sp) = ctx.unpackedValues[pc->a];
-                EXECUTE_NEXT;
-            INSTRUCTION(LoadVarChecked)
-                (++sp)->i = detail::toInt64Checked(static_cast<detail::Int128>(detail::readBits(*pc, words)) + pc->imm.i);
-                EXECUTE_NEXT;
-            INSTRUCTION(LoadVarSigned)
-                (++sp)->i = detail::toInt64Checked(static_cast<detail::Int128>(detail::readSignedBits(*pc, words)) + pc->imm.i);
-                EXECUTE_NEXT;
-            INSTRUCTION(LoadVarDouble)
-                (++sp)->d = std::bit_cast<double>(detail::readBits(*pc, words));
-                EXECUTE_NEXT;
-            INSTRUCTION(LoadVarWide)
-                throwEvaluationError("Integers with more than 64 bits and rational numbers require exact arithmetic.");
-            INSTRUCTION(RequirePresent)
-                if (((words[pc->a] >> pc->shift) & 1) == 0) {
-                    detail::throwMissingValue(expressionCode->optionalVariableNames[pc->imm.i]);
-                }
-                EXECUTE_NEXT;
-            INSTRUCTION(IntToReal)
-                sp->d = static_cast<double>(sp->i);
-                EXECUTE_NEXT;
-            INSTRUCTION(IntToRealSecond)
-                sp[-1].d = static_cast<double>(sp[-1].i);
-                EXECUTE_NEXT;
-            INSTRUCTION(Nop)
-                EXECUTE_NEXT;
-            INSTRUCTION(RealToIntExact)
-                sp->i = detail::realToIntExact(sp->d);
-                EXECUTE_NEXT;
-            INSTRUCTION(Pop)
-                --sp;
-                EXECUTE_NEXT;
-            INSTRUCTION(Jump)
-                pc = code + pc->a;
-                EXECUTE_CURRENT;
-            INSTRUCTION(JumpIfFalsePop)
-                if ((sp--)->i == 0) {
-                    pc = code + pc->a;
-                    EXECUTE_CURRENT;
-                }
-                EXECUTE_NEXT;
-            INSTRUCTION(JumpIfFalseKeep)
-                if (sp->i == 0) {
-                    pc = code + pc->a;
-                    EXECUTE_CURRENT;
-                }
-                --sp;
-                EXECUTE_NEXT;
-            INSTRUCTION(JumpIfTrueKeep)
-                if (sp->i != 0) {
-                    pc = code + pc->a;
-                    EXECUTE_CURRENT;
-                }
-                --sp;
-                EXECUTE_NEXT;
-            INSTRUCTION(Not)
-                sp->i = sp->i == 0 ? 1 : 0;
-                EXECUTE_NEXT;
-            INSTRUCTION(Xor)
-                --sp;
-                sp->i = (sp->i != 0) != (sp[1].i != 0) ? 1 : 0;
-                EXECUTE_NEXT;
-            INSTRUCTION(NegI)
-                if (sp->i == std::numeric_limits<int64_t>::min()) {
-                    detail::throwOverflow("-", 0, sp->i);
-                }
-                sp->i = -sp->i;
-                EXECUTE_NEXT;
-            INSTRUCTION(AddI)
-                --sp;
-                if (int64_t r; __builtin_add_overflow(sp->i, sp[1].i, &r)) {
-                    detail::throwOverflow("+", sp->i, sp[1].i);
-                } else {
-                    sp->i = r;
-                }
-                EXECUTE_NEXT;
-            INSTRUCTION(SubI)
-                --sp;
-                if (int64_t r; __builtin_sub_overflow(sp->i, sp[1].i, &r)) {
-                    detail::throwOverflow("-", sp->i, sp[1].i);
-                } else {
-                    sp->i = r;
-                }
-                EXECUTE_NEXT;
-            INSTRUCTION(MulI)
-                --sp;
-                if (int64_t r; __builtin_mul_overflow(sp->i, sp[1].i, &r)) {
-                    detail::throwOverflow("*", sp->i, sp[1].i);
-                } else {
-                    sp->i = r;
-                }
-                EXECUTE_NEXT;
-            INSTRUCTION(MinI)
-                --sp;
-                sp->i = std::min(sp->i, sp[1].i);
-                EXECUTE_NEXT;
-            INSTRUCTION(MaxI)
-                --sp;
-                sp->i = std::max(sp->i, sp[1].i);
-                EXECUTE_NEXT;
-            INSTRUCTION(ModI)
-                --sp;
-                sp->i = detail::truncatedModulo(sp->i, sp[1].i);
-                EXECUTE_NEXT;
-            INSTRUCTION(EModI)
-                --sp;
-                sp->i = detail::euclideanModulo(sp->i, sp[1].i);
-                EXECUTE_NEXT;
-            INSTRUCTION(NegR)
-                sp->d = -sp->d;
-                EXECUTE_NEXT;
-            INSTRUCTION(AddR)
-                --sp;
-                sp->d += sp[1].d;
-                EXECUTE_NEXT;
-            INSTRUCTION(SubR)
-                --sp;
-                sp->d -= sp[1].d;
-                EXECUTE_NEXT;
-            INSTRUCTION(MulR)
-                --sp;
-                sp->d *= sp[1].d;
-                EXECUTE_NEXT;
-            INSTRUCTION(DivR)
-                --sp;
-                // Division by zero yields infinity or NaN (as in PRISM). Users of the result check for finiteness where necessary.
-                sp->d /= sp[1].d;
-                EXECUTE_NEXT;
-            INSTRUCTION(MinR)
-                --sp;
-                sp->d = std::min(sp->d, sp[1].d);
-                EXECUTE_NEXT;
-            INSTRUCTION(MaxR)
-                --sp;
-                sp->d = std::max(sp->d, sp[1].d);
-                EXECUTE_NEXT;
-            INSTRUCTION(PowR)
-                --sp;
-                sp->d = std::pow(sp->d, sp[1].d);
-                EXECUTE_NEXT;
-            INSTRUCTION(SquareR)
-                --sp;
-                sp->d = sp->d * sp->d;
-                EXECUTE_NEXT;
-            INSTRUCTION(LogR) {
-                --sp;
-                double const b = sp[1].d;
-                sp->d = (b == 2.0) ? std::log2(sp->d) : ((b == 10.0) ? std::log10(sp->d) : std::log2(sp->d) / std::log2(b));
-                EXECUTE_NEXT;
-            }
-            INSTRUCTION(ModR)
-                --sp;
-                sp->d = std::fmod(sp->d, sp[1].d);
-                EXECUTE_NEXT;
-            INSTRUCTION(EModR)
-                --sp;
-                sp->d = detail::euclideanModulo(sp->d, sp[1].d);
-                EXECUTE_NEXT;
-            INSTRUCTION(Floor)
-                sp->i = detail::floorToInt(sp->d);
-                EXECUTE_NEXT;
-            INSTRUCTION(Ceil)
-                sp->i = detail::ceilToInt(sp->d);
-                EXECUTE_NEXT;
-            INSTRUCTION(Sin)
-                sp->d = std::sin(sp->d);
-                EXECUTE_NEXT;
-            INSTRUCTION(Cos)
-                sp->d = std::cos(sp->d);
-                EXECUTE_NEXT;
-            INSTRUCTION(EqI)
-                --sp;
-                sp->i = sp->i == sp[1].i;
-                EXECUTE_NEXT;
-            INSTRUCTION(NeI)
-                --sp;
-                sp->i = sp->i != sp[1].i;
-                EXECUTE_NEXT;
-            INSTRUCTION(LtI)
-                --sp;
-                sp->i = sp->i < sp[1].i;
-                EXECUTE_NEXT;
-            INSTRUCTION(LeI)
-                --sp;
-                sp->i = sp->i <= sp[1].i;
-                EXECUTE_NEXT;
-            INSTRUCTION(GtI)
-                --sp;
-                sp->i = sp->i > sp[1].i;
-                EXECUTE_NEXT;
-            INSTRUCTION(GeI)
-                --sp;
-                sp->i = sp->i >= sp[1].i;
-                EXECUTE_NEXT;
-            INSTRUCTION(EqR)
-                --sp;
-                sp->i = sp->d == sp[1].d;
-                EXECUTE_NEXT;
-            INSTRUCTION(NeR)
-                --sp;
-                sp->i = sp->d != sp[1].d;
-                EXECUTE_NEXT;
-            INSTRUCTION(LtR)
-                --sp;
-                sp->i = sp->d < sp[1].d;
-                EXECUTE_NEXT;
-            INSTRUCTION(LeR)
-                --sp;
-                sp->i = sp->d <= sp[1].d;
-                EXECUTE_NEXT;
-            INSTRUCTION(GtR)
-                --sp;
-                sp->i = sp->d > sp[1].d;
-                EXECUTE_NEXT;
-            INSTRUCTION(GeR)
-                --sp;
-                sp->i = sp->d >= sp[1].d;
-                EXECUTE_NEXT;
-            INSTRUCTION(AtLeastOne)
-            INSTRUCTION(AtMostOne)
-            INSTRUCTION(ExactlyOne) {
-                uint64_t count = 0;
-                for (uint32_t k = 0; k < pc->a; ++k) {
-                    count += (sp[-static_cast<int64_t>(k)].i != 0);
-                }
-                sp -= pc->a - 1;
-                sp->i = (pc->op == Op::AtLeastOne) ? (count >= 1) : ((pc->op == Op::AtMostOne) ? (count <= 1) : (count == 1));
-                EXECUTE_NEXT;
-            }
-            INSTRUCTION(VarEqConst)
-                (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) == pc->imm.i;
-                EXECUTE_NEXT;
-            INSTRUCTION(VarNeConst)
-                (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) != pc->imm.i;
-                EXECUTE_NEXT;
-            INSTRUCTION(VarLtConst)
-                (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) < pc->imm.i;
-                EXECUTE_NEXT;
-            INSTRUCTION(VarLeConst)
-                (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i;
-                EXECUTE_NEXT;
-            INSTRUCTION(VarGtConst)
-                (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) > pc->imm.i;
-                EXECUTE_NEXT;
-            INSTRUCTION(VarGeConst)
-                (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i;
-                EXECUTE_NEXT;
-            INSTRUCTION(LoadVarReal)
-                (++sp)->d = static_cast<double>(static_cast<int64_t>(((words[pc->a] >> pc->shift) & pc->mask) + static_cast<uint64_t>(pc->imm.i)));
-                EXECUTE_NEXT;
-            INSTRUCTION(Square)
-                sp->d = sp->d * sp->d;
-                EXECUTE_NEXT;
-            INSTRUCTION(AddIImm)
-                if (int64_t r; __builtin_add_overflow(sp->i, pc->imm.i, &r)) {
-                    detail::throwOverflow("+", sp->i, pc->imm.i);
-                } else {
-                    sp->i = r;
-                }
-                EXECUTE_NEXT;
-            INSTRUCTION(SubIImm)
-                if (int64_t r; __builtin_sub_overflow(sp->i, pc->imm.i, &r)) {
-                    detail::throwOverflow("-", sp->i, pc->imm.i);
-                } else {
-                    sp->i = r;
-                }
-                EXECUTE_NEXT;
-            INSTRUCTION(MulIImm)
-                if (int64_t r; __builtin_mul_overflow(sp->i, pc->imm.i, &r)) {
-                    detail::throwOverflow("*", sp->i, pc->imm.i);
-                } else {
-                    sp->i = r;
-                }
-                EXECUTE_NEXT;
-            INSTRUCTION(RSubIImm)
-                if (int64_t r; __builtin_sub_overflow(pc->imm.i, sp->i, &r)) {
-                    detail::throwOverflow("-", pc->imm.i, sp->i);
-                } else {
-                    sp->i = r;
-                }
-                EXECUTE_NEXT;
-            INSTRUCTION(AddRImm)
-                sp->d = sp->d + pc->imm.d;
-                EXECUTE_NEXT;
-            INSTRUCTION(SubRImm)
-                sp->d = sp->d - pc->imm.d;
-                EXECUTE_NEXT;
-            INSTRUCTION(MulRImm)
-                sp->d = sp->d * pc->imm.d;
-                EXECUTE_NEXT;
-            INSTRUCTION(DivRImm)
-                sp->d = sp->d / pc->imm.d;
-                EXECUTE_NEXT;
-            INSTRUCTION(RSubRImm)
-                sp->d = pc->imm.d - sp->d;
-                EXECUTE_NEXT;
-            INSTRUCTION(RDivRImm)
-                sp->d = pc->imm.d / sp->d;
-                EXECUTE_NEXT;
-            INSTRUCTION(VarEqConstJF)
-                if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) == pc->imm.i) {
-                    EXECUTE_NEXT;
-                }
-                (++sp)->i = 0;
-                pc += pc->offset;
-                EXECUTE_CURRENT;
-            INSTRUCTION(VarNeConstJF)
-                if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) != pc->imm.i) {
-                    EXECUTE_NEXT;
-                }
-                (++sp)->i = 0;
-                pc += pc->offset;
-                EXECUTE_CURRENT;
-            INSTRUCTION(VarLtConstJF)
-                if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) < pc->imm.i) {
-                    EXECUTE_NEXT;
-                }
-                (++sp)->i = 0;
-                pc += pc->offset;
-                EXECUTE_CURRENT;
-            INSTRUCTION(VarLeConstJF)
-                if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i) {
-                    EXECUTE_NEXT;
-                }
-                (++sp)->i = 0;
-                pc += pc->offset;
-                EXECUTE_CURRENT;
-            INSTRUCTION(VarGtConstJF)
-                if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) > pc->imm.i) {
-                    EXECUTE_NEXT;
-                }
-                (++sp)->i = 0;
-                pc += pc->offset;
-                EXECUTE_CURRENT;
-            INSTRUCTION(VarGeConstJF)
-                if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i) {
-                    EXECUTE_NEXT;
-                }
-                (++sp)->i = 0;
-                pc += pc->offset;
-                EXECUTE_CURRENT;
-            INSTRUCTION(VarEqConstJFPop)
-                pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) == pc->imm.i) ? 1 : pc->offset;
-                EXECUTE_CURRENT;
-            INSTRUCTION(VarNeConstJFPop)
-                pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) != pc->imm.i) ? 1 : pc->offset;
-                EXECUTE_CURRENT;
-            INSTRUCTION(VarLtConstJFPop)
-                pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) < pc->imm.i) ? 1 : pc->offset;
-                EXECUTE_CURRENT;
-            INSTRUCTION(VarLeConstJFPop)
-                pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i) ? 1 : pc->offset;
-                EXECUTE_CURRENT;
-            INSTRUCTION(VarGtConstJFPop)
-                pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) > pc->imm.i) ? 1 : pc->offset;
-                EXECUTE_CURRENT;
-            INSTRUCTION(VarGeConstJFPop)
-                pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i) ? 1 : pc->offset;
-                EXECUTE_CURRENT;
-            INSTRUCTION(LoadVarRet)
-                STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0].i = static_cast<int64_t>(((words[pc->a] >> pc->shift) & pc->mask) + static_cast<uint64_t>(pc->imm.i));
-                return;
-            INSTRUCTION(LoadUnpackedRet)
-                STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0] = ctx.unpackedValues[pc->a];
-                return;
-            INSTRUCTION(VarEqConstRet)
-                STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) == pc->imm.i;
-                return;
-            INSTRUCTION(VarNeConstRet)
-                STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) != pc->imm.i;
-                return;
-            INSTRUCTION(VarLtConstRet)
-                STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) < pc->imm.i;
-                return;
-            INSTRUCTION(VarLeConstRet)
-                STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i;
-                return;
-            INSTRUCTION(VarGtConstRet)
-                STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) > pc->imm.i;
-                return;
-            INSTRUCTION(VarGeConstRet)
-                STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i;
-                return;
-            INSTRUCTION(Ret)
-                STORM_LOG_ASSERT(sp == stack.data(), "Unexpected stack state after evaluation.");
-                return;
+    INSTRUCTION(PushInt)
+    (++sp)->i = pc->imm.i;
+    EXECUTE_NEXT;
+    INSTRUCTION(PushReal)
+    (++sp)->d = pc->imm.d;
+    EXECUTE_NEXT;
+    INSTRUCTION(LoadVar)
+    (++sp)->i = static_cast<int64_t>(((words[pc->a] >> pc->shift) & pc->mask) + static_cast<uint64_t>(pc->imm.i));
+    EXECUTE_NEXT;
+    INSTRUCTION(LoadVarStraddle) {
+        uint64_t raw = (words[pc->a] >> pc->shift) | (words[pc->a + 1] << (64 - pc->shift));
+        (++sp)->i = static_cast<int64_t>((raw & pc->mask) + static_cast<uint64_t>(pc->imm.i));
+        EXECUTE_NEXT;
+    }
+    INSTRUCTION(LoadUnpacked)
+    *(++sp) = ctx.unpackedValues[pc->a];
+    EXECUTE_NEXT;
+    INSTRUCTION(LoadVarChecked)
+    (++sp)->i = detail::toInt64Checked(static_cast<detail::Int128>(detail::readBits(*pc, words)) + pc->imm.i);
+    EXECUTE_NEXT;
+    INSTRUCTION(LoadVarSigned)
+    (++sp)->i = detail::toInt64Checked(static_cast<detail::Int128>(detail::readSignedBits(*pc, words)) + pc->imm.i);
+    EXECUTE_NEXT;
+    INSTRUCTION(LoadVarDouble)
+    (++sp)->d = std::bit_cast<double>(detail::readBits(*pc, words));
+    EXECUTE_NEXT;
+    INSTRUCTION(LoadVarWide)
+    throwEvaluationError("Integers with more than 64 bits and rational numbers require exact arithmetic.");
+    INSTRUCTION(RequirePresent)
+    if (((words[pc->a] >> pc->shift) & 1) == 0) {
+        detail::throwMissingValue(expressionCode->optionalVariableNames[pc->imm.i]);
+    }
+    EXECUTE_NEXT;
+    INSTRUCTION(IntToReal)
+    sp->d = static_cast<double>(sp->i);
+    EXECUTE_NEXT;
+    INSTRUCTION(IntToRealSecond)
+    sp[-1].d = static_cast<double>(sp[-1].i);
+    EXECUTE_NEXT;
+    INSTRUCTION(Nop)
+    EXECUTE_NEXT;
+    INSTRUCTION(RealToIntExact)
+    sp->i = detail::realToIntExact(sp->d);
+    EXECUTE_NEXT;
+    INSTRUCTION(Pop)
+    --sp;
+    EXECUTE_NEXT;
+    INSTRUCTION(Jump)
+    pc = code + pc->a;
+    EXECUTE_CURRENT;
+    INSTRUCTION(JumpIfFalsePop)
+    if ((sp--)->i == 0) {
+        pc = code + pc->a;
+        EXECUTE_CURRENT;
+    }
+    EXECUTE_NEXT;
+    INSTRUCTION(JumpIfFalseKeep)
+    if (sp->i == 0) {
+        pc = code + pc->a;
+        EXECUTE_CURRENT;
+    }
+    --sp;
+    EXECUTE_NEXT;
+    INSTRUCTION(JumpIfTrueKeep)
+    if (sp->i != 0) {
+        pc = code + pc->a;
+        EXECUTE_CURRENT;
+    }
+    --sp;
+    EXECUTE_NEXT;
+    INSTRUCTION(Not)
+    sp->i = sp->i == 0 ? 1 : 0;
+    EXECUTE_NEXT;
+    INSTRUCTION(Xor)
+    --sp;
+    sp->i = (sp->i != 0) != (sp[1].i != 0) ? 1 : 0;
+    EXECUTE_NEXT;
+    INSTRUCTION(NegI)
+    if (sp->i == std::numeric_limits<int64_t>::min()) {
+        detail::throwOverflow("-", 0, sp->i);
+    }
+    sp->i = -sp->i;
+    EXECUTE_NEXT;
+    INSTRUCTION(AddI)
+    --sp;
+    if (int64_t r; __builtin_add_overflow(sp->i, sp[1].i, &r)) {
+        detail::throwOverflow("+", sp->i, sp[1].i);
+    } else {
+        sp->i = r;
+    }
+    EXECUTE_NEXT;
+    INSTRUCTION(SubI)
+    --sp;
+    if (int64_t r; __builtin_sub_overflow(sp->i, sp[1].i, &r)) {
+        detail::throwOverflow("-", sp->i, sp[1].i);
+    } else {
+        sp->i = r;
+    }
+    EXECUTE_NEXT;
+    INSTRUCTION(MulI)
+    --sp;
+    if (int64_t r; __builtin_mul_overflow(sp->i, sp[1].i, &r)) {
+        detail::throwOverflow("*", sp->i, sp[1].i);
+    } else {
+        sp->i = r;
+    }
+    EXECUTE_NEXT;
+    INSTRUCTION(MinI)
+    --sp;
+    sp->i = std::min(sp->i, sp[1].i);
+    EXECUTE_NEXT;
+    INSTRUCTION(MaxI)
+    --sp;
+    sp->i = std::max(sp->i, sp[1].i);
+    EXECUTE_NEXT;
+    INSTRUCTION(EModI)
+    --sp;
+    sp->i = detail::euclideanModulo(sp->i, sp[1].i);
+    EXECUTE_NEXT;
+    INSTRUCTION(NegR)
+    sp->d = -sp->d;
+    EXECUTE_NEXT;
+    INSTRUCTION(AddR)
+    --sp;
+    sp->d += sp[1].d;
+    EXECUTE_NEXT;
+    INSTRUCTION(SubR)
+    --sp;
+    sp->d -= sp[1].d;
+    EXECUTE_NEXT;
+    INSTRUCTION(MulR)
+    --sp;
+    sp->d *= sp[1].d;
+    EXECUTE_NEXT;
+    INSTRUCTION(DivR)
+    --sp;
+    // Division by zero yields infinity or NaN (as in PRISM). Users of the result check for finiteness where necessary.
+    sp->d /= sp[1].d;
+    EXECUTE_NEXT;
+    INSTRUCTION(MinR)
+    --sp;
+    sp->d = std::min(sp->d, sp[1].d);
+    EXECUTE_NEXT;
+    INSTRUCTION(MaxR)
+    --sp;
+    sp->d = std::max(sp->d, sp[1].d);
+    EXECUTE_NEXT;
+    INSTRUCTION(PowR)
+    --sp;
+    sp->d = std::pow(sp->d, sp[1].d);
+    EXECUTE_NEXT;
+    INSTRUCTION(PowI)
+    --sp;
+    sp->i = detail::integerPower(sp->i, sp[1].i);
+    EXECUTE_NEXT;
+    INSTRUCTION(SquareR)
+    --sp;
+    sp->d = sp->d * sp->d;
+    EXECUTE_NEXT;
+    INSTRUCTION(LogR) {
+        --sp;
+        double const b = sp[1].d;
+        sp->d = (b == 2.0) ? std::log2(sp->d) : ((b == 10.0) ? std::log10(sp->d) : std::log2(sp->d) / std::log2(b));
+        EXECUTE_NEXT;
+    }
+    INSTRUCTION(EModR)
+    --sp;
+    sp->d = detail::euclideanModulo(sp->d, sp[1].d);
+    EXECUTE_NEXT;
+    INSTRUCTION(Floor)
+    sp->i = detail::floorToInt(sp->d);
+    EXECUTE_NEXT;
+    INSTRUCTION(Ceil)
+    sp->i = detail::ceilToInt(sp->d);
+    EXECUTE_NEXT;
+    INSTRUCTION(Sin)
+    sp->d = std::sin(sp->d);
+    EXECUTE_NEXT;
+    INSTRUCTION(Cos)
+    sp->d = std::cos(sp->d);
+    EXECUTE_NEXT;
+    INSTRUCTION(EqI)
+    --sp;
+    sp->i = sp->i == sp[1].i;
+    EXECUTE_NEXT;
+    INSTRUCTION(NeI)
+    --sp;
+    sp->i = sp->i != sp[1].i;
+    EXECUTE_NEXT;
+    INSTRUCTION(LtI)
+    --sp;
+    sp->i = sp->i < sp[1].i;
+    EXECUTE_NEXT;
+    INSTRUCTION(LeI)
+    --sp;
+    sp->i = sp->i <= sp[1].i;
+    EXECUTE_NEXT;
+    INSTRUCTION(GtI)
+    --sp;
+    sp->i = sp->i > sp[1].i;
+    EXECUTE_NEXT;
+    INSTRUCTION(GeI)
+    --sp;
+    sp->i = sp->i >= sp[1].i;
+    EXECUTE_NEXT;
+    INSTRUCTION(EqR)
+    --sp;
+    sp->i = sp->d == sp[1].d;
+    EXECUTE_NEXT;
+    INSTRUCTION(NeR)
+    --sp;
+    sp->i = sp->d != sp[1].d;
+    EXECUTE_NEXT;
+    INSTRUCTION(LtR)
+    --sp;
+    sp->i = sp->d < sp[1].d;
+    EXECUTE_NEXT;
+    INSTRUCTION(LeR)
+    --sp;
+    sp->i = sp->d <= sp[1].d;
+    EXECUTE_NEXT;
+    INSTRUCTION(GtR)
+    --sp;
+    sp->i = sp->d > sp[1].d;
+    EXECUTE_NEXT;
+    INSTRUCTION(GeR)
+    --sp;
+    sp->i = sp->d >= sp[1].d;
+    EXECUTE_NEXT;
+    INSTRUCTION(AtLeastOne)
+    INSTRUCTION(AtMostOne)
+    INSTRUCTION(ExactlyOne) {
+        uint64_t count = 0;
+        for (uint32_t k = 0; k < pc->a; ++k) {
+            count += (sp[-static_cast<int64_t>(k)].i != 0);
+        }
+        sp -= pc->a - 1;
+        sp->i = (pc->op == Op::AtLeastOne) ? (count >= 1) : ((pc->op == Op::AtMostOne) ? (count <= 1) : (count == 1));
+        EXECUTE_NEXT;
+    }
+    INSTRUCTION(VarEqConst)
+    (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) == pc->imm.i;
+    EXECUTE_NEXT;
+    INSTRUCTION(VarNeConst)
+    (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) != pc->imm.i;
+    EXECUTE_NEXT;
+    INSTRUCTION(VarLtConst)
+    (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) < pc->imm.i;
+    EXECUTE_NEXT;
+    INSTRUCTION(VarLeConst)
+    (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i;
+    EXECUTE_NEXT;
+    INSTRUCTION(VarGtConst)
+    (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) > pc->imm.i;
+    EXECUTE_NEXT;
+    INSTRUCTION(VarGeConst)
+    (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i;
+    EXECUTE_NEXT;
+    INSTRUCTION(LoadVarReal)
+    (++sp)->d = static_cast<double>(static_cast<int64_t>(((words[pc->a] >> pc->shift) & pc->mask) + static_cast<uint64_t>(pc->imm.i)));
+    EXECUTE_NEXT;
+    INSTRUCTION(Square)
+    sp->d = sp->d * sp->d;
+    EXECUTE_NEXT;
+    INSTRUCTION(AddIImm)
+    if (int64_t r; __builtin_add_overflow(sp->i, pc->imm.i, &r)) {
+        detail::throwOverflow("+", sp->i, pc->imm.i);
+    } else {
+        sp->i = r;
+    }
+    EXECUTE_NEXT;
+    INSTRUCTION(SubIImm)
+    if (int64_t r; __builtin_sub_overflow(sp->i, pc->imm.i, &r)) {
+        detail::throwOverflow("-", sp->i, pc->imm.i);
+    } else {
+        sp->i = r;
+    }
+    EXECUTE_NEXT;
+    INSTRUCTION(MulIImm)
+    if (int64_t r; __builtin_mul_overflow(sp->i, pc->imm.i, &r)) {
+        detail::throwOverflow("*", sp->i, pc->imm.i);
+    } else {
+        sp->i = r;
+    }
+    EXECUTE_NEXT;
+    INSTRUCTION(RSubIImm)
+    if (int64_t r; __builtin_sub_overflow(pc->imm.i, sp->i, &r)) {
+        detail::throwOverflow("-", pc->imm.i, sp->i);
+    } else {
+        sp->i = r;
+    }
+    EXECUTE_NEXT;
+    INSTRUCTION(AddRImm)
+    sp->d = sp->d + pc->imm.d;
+    EXECUTE_NEXT;
+    INSTRUCTION(SubRImm)
+    sp->d = sp->d - pc->imm.d;
+    EXECUTE_NEXT;
+    INSTRUCTION(MulRImm)
+    sp->d = sp->d * pc->imm.d;
+    EXECUTE_NEXT;
+    INSTRUCTION(DivRImm)
+    sp->d = sp->d / pc->imm.d;
+    EXECUTE_NEXT;
+    INSTRUCTION(RSubRImm)
+    sp->d = pc->imm.d - sp->d;
+    EXECUTE_NEXT;
+    INSTRUCTION(RDivRImm)
+    sp->d = pc->imm.d / sp->d;
+    EXECUTE_NEXT;
+    INSTRUCTION(VarEqConstJF)
+    if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) == pc->imm.i) {
+        EXECUTE_NEXT;
+    }
+    (++sp)->i = 0;
+    pc += pc->offset;
+    EXECUTE_CURRENT;
+    INSTRUCTION(VarNeConstJF)
+    if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) != pc->imm.i) {
+        EXECUTE_NEXT;
+    }
+    (++sp)->i = 0;
+    pc += pc->offset;
+    EXECUTE_CURRENT;
+    INSTRUCTION(VarLtConstJF)
+    if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) < pc->imm.i) {
+        EXECUTE_NEXT;
+    }
+    (++sp)->i = 0;
+    pc += pc->offset;
+    EXECUTE_CURRENT;
+    INSTRUCTION(VarLeConstJF)
+    if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i) {
+        EXECUTE_NEXT;
+    }
+    (++sp)->i = 0;
+    pc += pc->offset;
+    EXECUTE_CURRENT;
+    INSTRUCTION(VarGtConstJF)
+    if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) > pc->imm.i) {
+        EXECUTE_NEXT;
+    }
+    (++sp)->i = 0;
+    pc += pc->offset;
+    EXECUTE_CURRENT;
+    INSTRUCTION(VarGeConstJF)
+    if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i) {
+        EXECUTE_NEXT;
+    }
+    (++sp)->i = 0;
+    pc += pc->offset;
+    EXECUTE_CURRENT;
+    INSTRUCTION(VarEqConstJFPop)
+    pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) == pc->imm.i) ? 1 : pc->offset;
+    EXECUTE_CURRENT;
+    INSTRUCTION(VarNeConstJFPop)
+    pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) != pc->imm.i) ? 1 : pc->offset;
+    EXECUTE_CURRENT;
+    INSTRUCTION(VarLtConstJFPop)
+    pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) < pc->imm.i) ? 1 : pc->offset;
+    EXECUTE_CURRENT;
+    INSTRUCTION(VarLeConstJFPop)
+    pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i) ? 1 : pc->offset;
+    EXECUTE_CURRENT;
+    INSTRUCTION(VarGtConstJFPop)
+    pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) > pc->imm.i) ? 1 : pc->offset;
+    EXECUTE_CURRENT;
+    INSTRUCTION(VarGeConstJFPop)
+    pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i) ? 1 : pc->offset;
+    EXECUTE_CURRENT;
+    INSTRUCTION(LoadVarRet)
+    STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
+    stack[0].i = static_cast<int64_t>(((words[pc->a] >> pc->shift) & pc->mask) + static_cast<uint64_t>(pc->imm.i));
+    return;
+    INSTRUCTION(LoadUnpackedRet)
+    STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
+    stack[0] = ctx.unpackedValues[pc->a];
+    return;
+    INSTRUCTION(VarEqConstRet)
+    STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
+    stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) == pc->imm.i;
+    return;
+    INSTRUCTION(VarNeConstRet)
+    STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
+    stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) != pc->imm.i;
+    return;
+    INSTRUCTION(VarLtConstRet)
+    STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
+    stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) < pc->imm.i;
+    return;
+    INSTRUCTION(VarLeConstRet)
+    STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
+    stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i;
+    return;
+    INSTRUCTION(VarGtConstRet)
+    STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
+    stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) > pc->imm.i;
+    return;
+    INSTRUCTION(VarGeConstRet)
+    STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
+    stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i;
+    return;
+    INSTRUCTION(Ret)
+    STORM_LOG_ASSERT(sp == stack.data(), "Unexpected stack state after evaluation.");
+    return;
     DISPATCH_END
 }
 

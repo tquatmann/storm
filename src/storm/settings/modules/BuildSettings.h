@@ -145,11 +145,12 @@ class BuildSettings : public ModuleSettings {
      */
     uint64_t getExplorationStateLimit() const;
 
-    /// Retrieves whether the new sparse model builder (storm::builder::SparseModelBuilder) shall be used for JANI and PRISM models.
-    bool isNewSparseBuilderSet() const;
-    /// Retrieves whether numbers of arbitrary precision shall be used while building sparse models. Implies isNewSparseBuilderSet().
+    /// Retrieves whether the legacy builder (storm::builder::ExplicitModelBuilder) shall be used to build sparse models from JANI and PRISM instead of
+    /// storm::builder::SparseModelBuilder.
+    bool isLegacySparseBuilderSet() const;
+    /// Retrieves whether numbers of arbitrary precision shall be used while building sparse models. Not supported by the legacy builder.
     bool isPedanticSet() const;
-    /// Settings of the new sparse model builder.
+    /// Settings of the (non-legacy) sparse model builder.
     uint64_t getSparseBuilderThreads() const;
     std::string getSparseBuilderStorage() const;
     bool isSparseBuilderCanonicalOrderSet() const;

@@ -26,7 +26,9 @@
 namespace storm::builder::sparsemodel {
 
 template<typename Arithmetic>
-CompiledJaniModel<Arithmetic>::CompiledJaniModel(storm::jani::Model const& originalModel, storm::builder::BuilderOptions const& options) {
+CompiledJaniModel<Arithmetic>::CompiledJaniModel(storm::jani::Model const& originalModel, storm::builder::BuilderOptions const& options,
+                                                 NumberDomain numberDomain)
+    : CompiledModel<Arithmetic>(numberDomain) {
     STORM_LOG_ASSERT(storm::jani::Model::SILENT_ACTION_INDEX == SilentActionIndex, "Unexpected index of silent action.");
     preprocess(originalModel);
     switch (model->getModelType()) {
@@ -47,6 +49,9 @@ CompiledJaniModel<Arithmetic>::CompiledJaniModel(storm::jani::Model const& origi
     }
     this->setOptions(options);
     createLayoutAndTransientVariables(options);
+    if (numberDomain == NumberDomain::RationalFunctions) {
+        findParametricTransientVariables();
+    }
     createInitialStateInformation();
     compileAutomata();
     compileComposition();
@@ -86,7 +91,15 @@ void CompiledJaniModel<Arithmetic>::preprocess(storm::jani::Model const& origina
     }
     STORM_LOG_THROW(features.empty(), storm::exceptions::NotSupportedException,
                     "The sparse model builder does not support the following model feature(s): " << features.toString() << ".");
-    if (m.hasUndefinedConstants()) {
+    if (this->numberDomain == NumberDomain::RationalFunctions) {
+        STORM_LOG_THROW(m.undefinedConstantsAreGraphPreserving(), storm::exceptions::InvalidArgumentException,
+                        "The input model contains undefined constants that influence the graph structure of the underlying model, which is not allowed.");
+        std::set<storm::expressions::Variable> parameters;
+        for (auto const& constant : m.getUndefinedConstants()) {
+            parameters.insert(constant.get().getExpressionVariable());
+        }
+        this->setParameters(parameters);
+    } else if (m.hasUndefinedConstants()) {
         std::stringstream stream;
         bool first = true;
         for (auto const& constant : m.getUndefinedConstants()) {
@@ -189,10 +202,60 @@ void CompiledJaniModel<Arithmetic>::createLayoutAndTransientVariables(storm::bui
     this->setLayout(layoutBuilder.build());
     for (uint64_t slot = 0; slot < transientVariables.size(); ++slot) {
         auto const* v = transientVariables[slot];
-        STORM_LOG_THROW(v->hasInitExpression(), storm::exceptions::WrongFormatException,
-                        "Transient variable '" << v->getName() << "' has no initial value.");
+        STORM_LOG_THROW(v->hasInitExpression(), storm::exceptions::WrongFormatException, "Transient variable '" << v->getName() << "' has no initial value.");
         this->transientDefaults.push_back(this->evaluateConstantExpression(v->getInitExpression(), this->transientVariables.getKind(slot),
                                                                            "initial value of transient variable '" + v->getName() + "'"));
+    }
+}
+
+template<typename Arithmetic>
+void CompiledJaniModel<Arithmetic>::findParametricTransientVariables() {
+    auto& parametricExpressions = *this->parametricExpressions;
+    bool changed = true;
+    auto processAssignment = [&](storm::jani::Assignment const& assignment) {
+        // The slots of all real-valued transient variables that might be written by the assignment
+        std::vector<uint64_t> slots;
+        auto addSlot = [this, &slots](storm::expressions::Variable const& variable) {
+            if (auto slot = this->transientVariables.getSlot(variable); slot && this->transientVariables.getKind(*slot) == ValueKind::Real) {
+                slots.push_back(*slot);
+            }
+        };
+        if (assignment.lValueIsVariable()) {
+            addSlot(assignment.getExpressionVariable());
+        } else {
+            for (auto const& element : getArrayAccess(assignment.getLValue()).elements) {
+                if (element) {
+                    addSlot(*element);
+                }
+            }
+        }
+        auto isParametric = [this](uint64_t slot) { return this->isParametricTransientVariable(slot); };
+        // Elements of an array that are written by the same assignment are treated uniformly.
+        if (parametricExpressions.dependsOnParameters(assignment.getAssignedExpression()) || std::any_of(slots.begin(), slots.end(), isParametric)) {
+            for (auto const slot : slots) {
+                if (!isParametric(slot)) {
+                    parametricExpressions.addParametricTransientVariable(this->transientVariables.getVariable(slot), slot);
+                    changed = true;
+                }
+            }
+        }
+    };
+    while (changed) {
+        changed = false;
+        for (auto const& automatonRef : parallelAutomata) {
+            for (auto const& location : automatonRef.get().getLocations()) {
+                for (auto const& assignment : location.getAssignments().getTransientAssignments()) {
+                    processAssignment(assignment);
+                }
+            }
+            for (auto const& edge : automatonRef.get().getEdges()) {
+                for (auto const& destination : edge.getDestinations()) {
+                    for (auto const& assignment : destination.getOrderedAssignments()) {
+                        processAssignment(assignment);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -207,8 +270,8 @@ void CompiledJaniModel<Arithmetic>::createInitialStateInformation() {
             std::optional<int64_t> value;
             if (v.hasInitExpression()) {
                 auto const valueKind = kindOfJaniType(v.getType(), v.getName());
-                value = Arithmetic::toInt(
-                    this->evaluateConstantExpression(v.getInitExpression(), valueKind, "initial value of variable '" + v.getName() + "'"));
+                value =
+                    Arithmetic::toInt(this->evaluateConstantExpression(v.getInitExpression(), valueKind, "initial value of variable '" + v.getName() + "'"));
             }
             this->initialVariables.push_back({index, value});
         }
@@ -246,6 +309,29 @@ std::vector<storm::expressions::Expression> CompiledJaniModel<Arithmetic>::getIn
 
 template<typename Arithmetic>
 void CompiledJaniModel<Arithmetic>::compileAutomata() {
+    // Guards, rates, and probabilities refer to the values of the transient variables in the current state, which might be given by the current locations.
+    std::set<storm::expressions::Variable> locationTransientVariables;
+    for (storm::jani::Automaton const& automaton : parallelAutomata) {
+        for (auto const& location : automaton.getLocations()) {
+            for (auto const& assignment : location.getAssignments().getTransientAssignments()) {
+                if (assignment.lValueIsVariable()) {
+                    locationTransientVariables.insert(assignment.getExpressionVariable());
+                } else {
+                    for (auto const& element : getArrayAccess(assignment.getLValue()).elements) {
+                        if (element) {
+                            locationTransientVariables.insert(*element);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    auto checkForLocationTransients = [this, &locationTransientVariables](storm::expressions::Expression const& expression) {
+        if (!this->needsLocationTransientsForEdges && !locationTransientVariables.empty()) {
+            this->needsLocationTransientsForEdges = expression.containsVariable(locationTransientVariables);
+        }
+    };
+
     for (uint64_t i = 0; i < parallelAutomata.size(); ++i) {
         auto const& automaton = parallelAutomata[i].get();
         uint64_t const modelAutomatonIndex = model->getAutomatonIndex(automaton.getName());
@@ -267,9 +353,9 @@ void CompiledJaniModel<Arithmetic>::compileAutomata() {
                 auto slot = this->transientVariables.getSlot(assignment.getExpressionVariable());
                 STORM_LOG_THROW(slot.has_value(), storm::exceptions::WrongFormatException,
                                 "Location assigns non-transient variable '" << assignment.getExpressionVariable().getName() << "'.");
-                this->assignments.push_back(
-                    CompiledAssignment{CompiledAssignment::Target::TransientVariable, static_cast<uint32_t>(*slot),
-                                       this->compileExpression(assignment.getAssignedExpression(), this->transientVariables.getKind(*slot))});
+                CompiledAssignment compiledAssignment{CompiledAssignment::Target::TransientVariable, static_cast<uint32_t>(*slot), CompiledExpression()};
+                this->compileTransientValue(assignment.getAssignedExpression(), *slot, compiledAssignment);
+                this->assignments.push_back(compiledAssignment);
             }
             ca.locationTransientOffsets.push_back(static_cast<uint32_t>(this->assignments.size()));
         }
@@ -286,11 +372,13 @@ void CompiledJaniModel<Arithmetic>::compileAutomata() {
             STORM_LOG_THROW(this->kind != ModelKind::Ctmc || ce.hasRate, storm::exceptions::WrongFormatException,
                             "Edge of automaton '" << automaton.getName() << "' in CTMC has no rate.");
             if (ce.hasRate) {
-                ce.rate = this->compileExpression(edge.getRate(), ValueKind::Real);
+                ce.rate = this->compileNumber(edge.getRate());
+                checkForLocationTransients(edge.getRate());
             }
             ce.destinationsBegin = static_cast<uint32_t>(this->destinations.size());
             for (auto const& destination : edge.getDestinations()) {
-                this->beginDestination(destination.getLocationIndex(), destination.getProbability());
+                this->beginDestination(destination.getLocationIndex(), this->compileNumber(destination.getProbability()));
+                checkForLocationTransients(destination.getProbability());
                 for (auto const& assignment : destination.getOrderedAssignments()) {
                     if (assignment.lValueIsVariable()) {
                         this->addAssignment(assignment.getExpressionVariable(), assignment.getAssignedExpression(), assignment.getLevel());
@@ -302,6 +390,7 @@ void CompiledJaniModel<Arithmetic>::compileAutomata() {
                 }
                 this->endDestination();
             }
+            checkForLocationTransients(edge.getGuard());
             this->addEdge(std::move(ce), edge.getGuard(), edge.getSourceLocationIndex());
             ++edgeIndex;
         }
@@ -419,7 +508,7 @@ void CompiledJaniModel<Arithmetic>::compileRewardsLabelsAndTerminals(storm::buil
                         "Transition rewards are not supported and a reduction to action-based rewards was not possible.");
         CompiledRewardModel rewardModel;
         rewardModel.name = name;
-        CompiledExpression const compiled = this->compileExpression(transform(expression), ValueKind::Real);
+        CompiledNumber const compiled = this->compileNumber(transform(expression));
         if (info.hasStateRewards()) {
             rewardModel.stateReward = compiled;
         }

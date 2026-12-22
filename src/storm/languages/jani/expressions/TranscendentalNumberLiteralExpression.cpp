@@ -26,7 +26,8 @@ double TranscendentalNumberLiteralExpression::evaluateAsDouble(Valuation const*)
 }
 
 bool TranscendentalNumberLiteralExpression::isLiteral() const {
-    return true;
+    // The value of a literal can be evaluated exactly (e.g. when simplifying expressions), which is not the case for transcendental numbers.
+    return false;
 }
 
 void TranscendentalNumberLiteralExpression::gatherVariables(std::set<storm::expressions::Variable>&) const {

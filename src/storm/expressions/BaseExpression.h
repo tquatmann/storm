@@ -140,7 +140,7 @@ class BaseExpression : public std::enable_shared_from_this<BaseExpression> {
     virtual bool containsVariables() const;
 
     /*!
-     * Retrieves whether the expression is a literal.
+     * Retrieves whether the expression is a literal, i.e., a constant whose value can be evaluated exactly.
      *
      * @return True iff the expression is a literal.
      */

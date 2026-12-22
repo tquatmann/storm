@@ -1,15 +1,19 @@
 #include "storm/storage/valuations/compiledexpressions/ExpressionCode.h"
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <limits>
 #include <sstream>
+#include <type_traits>
 
 #include "storm/storage/valuations/compiledexpressions/PackedLayout.h"
 
 namespace storm::storage::sparse::compiledexpressions {
 
 void throwEvaluationError(std::string const& message) {
-    STORM_LOG_THROW(false, storm::exceptions::WrongFormatException, "Error while evaluating an expression: " << message);
+    // Do not log an error: it is fine if (constant) subexpressions that are never evaluated during the exploration are erroneous.
+    throw storm::exceptions::WrongFormatException() << "Error while evaluating an expression: " << message;
 }
 
 namespace detail {
@@ -22,23 +26,64 @@ void throwOverflow(char const* op, int64_t a, int64_t b) {
 void throwMissingValue(std::string const& variableName) {
     throwEvaluationError("The optional variable '" + variableName + "' has no value.");
 }
+void throwNotIntegral(double value) {
+    std::stringstream ss;
+    ss.precision(std::numeric_limits<double>::max_digits10);
+    ss << "The real value " << value << " is used where an integer is required but it is not integral.";
+    throwEvaluationError(ss.str());
+}
 void throwExceedsInt64() {
     throwEvaluationError(
         "The value of a variable exceeds the range of 64-bit integers. Consider the pedantic (exact) mode, which uses arbitrary precision arithmetic.");
 }
 }  // namespace detail
 
-int64_t ExactArithmetic::toInt(Value const& v) {
-    if (!storm::utility::isInteger(v)) {
-        std::stringstream ss;
-        ss << "The value " << v << " is used where an integer is required but it is not integral.";
-        throwEvaluationError(ss.str());
+namespace {
+template<typename RationalType>
+double toNearestDoubleHelper(RationalType const& value) {
+    double const approximation = storm::utility::convertNumber<double>(value);
+    if constexpr (std::is_same_v<RationalType, storm::GmpRationalNumber>) {
+        if (!std::isfinite(approximation)) {
+            return approximation;
+        }
+        // The approximation is obtained by truncation, i.e., the value lies between the approximation and the next double that is further away from zero.
+        RationalType const lower(approximation);  // exact
+        if (lower == value) {
+            return approximation;
+        }
+        double const next = std::nextafter(approximation, value < 0 ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity());
+        if (!std::isfinite(next)) {
+            return approximation;
+        }
+        RationalType const middle = (lower + RationalType(next)) / 2;
+        int const comparison = value < 0 ? cmp(middle, value) : cmp(value, middle);
+        // In case of a tie, choose the double whose last bit is zero
+        bool const roundAway = comparison > 0 || (comparison == 0 && (std::bit_cast<uint64_t>(approximation) & 1) != 0);
+        return roundAway ? next : approximation;
+    } else {
+        return approximation;
     }
+}
+}  // namespace
+
+double toNearestDouble(storm::RationalNumber const& value) {
+    return toNearestDoubleHelper(value);
+}
+
+bool ExactArithmetic::fitsInt64(Value const& v) {
     static storm::RationalNumber const minInt64(rationalFromInt(std::numeric_limits<int64_t>::min()));
     static storm::RationalNumber const maxInt64(rationalFromInt(std::numeric_limits<int64_t>::max()));
-    if (v < minInt64 || v > maxInt64) {
+    return storm::utility::isInteger(v) && v >= minInt64 && v <= maxInt64;
+}
+
+int64_t ExactArithmetic::toInt(Value const& v) {
+    if (!fitsInt64(v)) {
         std::stringstream ss;
-        ss << "The integer value " << v << " exceeds the range of 64-bit integers.";
+        if (storm::utility::isInteger(v)) {
+            ss << "The integer value " << v << " exceeds the range of 64-bit integers.";
+        } else {
+            ss << "The value " << v << " is used where an integer is required but it is not integral.";
+        }
         throwEvaluationError(ss.str());
     }
     return storm::utility::convertNumber<int64_t>(v);
@@ -95,15 +140,6 @@ Q exactEuclideanModulo(Q const& a, Q const& b) {
     }
     Q const absB = b < Q(0) ? Q(-b) : b;
     return a - absB * storm::utility::floor<Q>(a / absB);
-}
-
-Q exactTruncatedModulo(Q const& a, Q const& b) {
-    if (carl::isZero(b)) {
-        throwEvaluationError("Modulo by zero.");
-    }
-    Q const quotient = a / b;
-    Q const truncated = quotient < Q(0) ? storm::utility::ceil<Q>(quotient) : storm::utility::floor<Q>(quotient);
-    return a - b * truncated;
 }
 
 Q exactPow(Q const& base, Q const& exponent) {
@@ -250,11 +286,6 @@ void CompiledExpressionEvaluator<ExactArithmetic>::run(uint32_t start, Evaluatio
                     *sp = sp[1];
                 }
                 break;
-            case Op::ModI:
-            case Op::ModR:
-                --sp;
-                *sp = exactTruncatedModulo(*sp, sp[1]);
-                break;
             case Op::EModI:
             case Op::EModR:
                 --sp;
@@ -268,6 +299,7 @@ void CompiledExpressionEvaluator<ExactArithmetic>::run(uint32_t start, Evaluatio
                 *sp /= sp[1];
                 break;
             case Op::PowR:
+            case Op::PowI:
                 --sp;
                 *sp = exactPow(*sp, sp[1]);
                 break;

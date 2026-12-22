@@ -88,7 +88,7 @@ inline std::shared_ptr<storm::models::symbolic::Model<storm::dd::DdType::CUDD, s
 }
 
 /**
- * Initializes an explict model builder; an object/algorithm that is used to build sparse models
+ * Initializes a (legacy) explicit model builder; an object/algorithm that is used to build sparse models. See also makeSparseModelBuilder.
  * @tparam ValueType Type of the probabilities in the sparse model
  * @param model SymbolicModelDescription of the model
  * @param options Builder options
@@ -117,28 +117,55 @@ storm::builder::ExplicitModelBuilder<ValueType> makeExplicitModelBuilder(
     return storm::builder::ExplicitModelBuilder<ValueType>(generator, explorationOptions);
 }
 
+/**
+ * Initializes a sparse model builder. In contrast to the (legacy) explicit model builder, action masks are given as functions and also supported for JANI.
+ * If available, the global settings determine the number of threads, the arithmetic, and similar options of the builder.
+ * @tparam ValueType Type of the probabilities in the sparse model
+ * @param model SymbolicModelDescription of the model
+ * @param options Builder options
+ * @param actionMask If given, only those actions are expanded for which this function returns true. Gets the current state and the index of the action.
+ * @param explorationOptions The exploration order, the state limit, and whether deadlocks are fixed
+ * @param buildStateLookup If true, SparseModelBuilder::exportStateLookup can be used after building the model
+ * @return A builder
+ */
+template<typename ValueType>
+storm::builder::SparseModelBuilder<ValueType> makeSparseModelBuilder(
+    storm::languages::SymbolicModelDescription const& model, storm::builder::BuilderOptions const& options,
+    typename storm::builder::SparseModelBuilder<ValueType>::ActionMask const& actionMask = {},
+    typename storm::builder::ExplicitModelBuilder<ValueType>::Options const& explorationOptions =
+        typename storm::builder::ExplicitModelBuilder<ValueType>::Options(),
+    bool buildStateLookup = false) {
+    storm::builder::SparseModelBuilderSettings settings;
+    if (storm::settings::hasModule<storm::settings::modules::BuildSettings>()) {
+        settings = storm::builder::SparseModelBuilderSettings::fromGlobalSettings();
+    }
+    settings.explorationOrder = explorationOptions.explorationOrder;
+    settings.explorationStateLimit = explorationOptions.explorationStateLimit;
+    settings.fixDeadlocks = explorationOptions.fixDeadlocks;
+    settings.buildStateLookup = buildStateLookup;
+    storm::builder::SparseModelBuilder<ValueType> builder(model, options, settings);
+    if (actionMask) {
+        builder.setActionMask(actionMask);
+    }
+    return builder;
+}
+
+/**
+ * Builds a sparse model from the given model description. Uses the legacy builder if this is requested in the global settings.
+ */
 template<typename ValueType>
 std::shared_ptr<storm::models::sparse::Model<ValueType>> buildSparseModel(
     storm::languages::SymbolicModelDescription const& model, storm::builder::BuilderOptions const& options,
     typename storm::builder::ExplicitModelBuilder<ValueType>::Options const& explorationOptions =
         typename storm::builder::ExplicitModelBuilder<ValueType>::Options()) {
-    if (storm::settings::hasModule<storm::settings::modules::BuildSettings>() &&
-        storm::settings::getModule<storm::settings::modules::BuildSettings>().isNewSparseBuilderSet()) {
-        if constexpr (std::is_same_v<ValueType, double> || std::is_same_v<ValueType, storm::RationalNumber>) {
-            if (storm::builder::SparseModelBuilder<ValueType>::canHandle(model)) {
-                auto settings = storm::builder::SparseModelBuilderSettings::fromGlobalSettings();
-                settings.explorationOrder = explorationOptions.explorationOrder;
-                settings.explorationStateLimit = explorationOptions.explorationStateLimit;
-                settings.fixDeadlocks = explorationOptions.fixDeadlocks;
-                return storm::builder::SparseModelBuilder<ValueType>(model, options, settings).build();
-            }
+    if (storm::settings::hasModule<storm::settings::modules::BuildSettings>()) {
+        auto const& buildSettings = storm::settings::getModule<storm::settings::modules::BuildSettings>();
+        if (buildSettings.isLegacySparseBuilderSet()) {
+            STORM_LOG_THROW(!buildSettings.isPedanticSet(), storm::exceptions::NotSupportedException, "The legacy builder does not support the pedantic mode.");
+            return makeExplicitModelBuilder<ValueType>(model, options, nullptr, explorationOptions).build();
         }
-        STORM_LOG_THROW(!storm::settings::getModule<storm::settings::modules::BuildSettings>().isPedanticSet(), storm::exceptions::NotSupportedException,
-                        "Pedantic mode is not supported for this kind of model.");
-        STORM_LOG_WARN("The new sparse model builder does not support this kind of model. Using the legacy builder instead.");
     }
-    storm::builder::ExplicitModelBuilder<ValueType> builder = makeExplicitModelBuilder<ValueType>(model, options, nullptr, explorationOptions);
-    return builder.build();
+    return makeSparseModelBuilder<ValueType>(model, options, {}, explorationOptions).build();
 }
 
 template<typename ValueType>

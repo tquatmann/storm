@@ -50,6 +50,13 @@ namespace parser {
 template<typename ValueType>
 const bool JaniParser<ValueType>::defaultVariableTransient = false;
 const std::string VARIABLE_AUTOMATON_DELIMITER = "_";
+
+/// Checks whether the expression is known to have the constant value one. Does not consider expressions whose value is not known at this point (e.g. function
+/// calls).
+bool isConstantOne(storm::expressions::Expression const& expression) {
+    auto const simplified = expression.simplify();
+    return simplified.isLiteral() && simplified.hasNumericalType() && storm::utility::isOne(simplified.evaluateAsRational());
+}
 template<typename ValueType>
 const std::set<std::string> JaniParser<ValueType>::unsupportedOpstrings({"tan",  "cot",  "sec",   "csc",   "asin",  "acos",  "atan",
                                                                          "acot", "asec", "acsc",  "sinh",  "cosh",  "tanh",  "coth",
@@ -459,8 +466,7 @@ std::shared_ptr<storm::logic::Formula const> JaniParser<ValueType>::parseFormula
                     storm::logic::RewardAccumulation boundRewardAccumulation = parseRewardAccumulation(rewInst.at("accumulate"), scope.description);
                     bool steps = (boundRewardAccumulation.isStepsSet() || boundRewardAccumulation.isExitSet()) && boundRewardAccumulation.size() == 1;
                     bool time = boundRewardAccumulation.isTimeSet() && boundRewardAccumulation.size() == 1 && !model.isDiscreteTimeModel();
-                    if ((steps || time) && !rewInstRewardModelExpression.containsVariables() &&
-                        storm::utility::isOne(rewInstRewardModelExpression.evaluateAsRational())) {
+                    if ((steps || time) && isConstantOne(rewInstRewardModelExpression)) {
                         boundReferences.emplace_back(steps ? storm::logic::TimeBoundType::Steps : storm::logic::TimeBoundType::Time);
                     } else {
                         std::string rewInstRewardModelName = rewInstRewardModelExpression.toString();
@@ -478,7 +484,7 @@ std::shared_ptr<storm::logic::Formula const> JaniParser<ValueType>::parseFormula
                 return std::make_shared<storm::logic::RewardOperatorFormula>(
                     std::make_shared<storm::logic::CumulativeRewardFormula>(bounds, boundReferences, rewardAccumulation), rewardName, opInfo);
             } else {
-                time = !rewExpr.containsVariables() && storm::utility::isOne(rewExpr.evaluateAsRational());
+                time = isConstantOne(rewExpr);
                 std::shared_ptr<storm::logic::Formula const> subformula;
                 if (propertyStructure.count("reach") > 0) {
                     auto formulaContext = time ? storm::logic::FormulaContext::Time : storm::logic::FormulaContext::Reward;
@@ -568,8 +574,7 @@ std::shared_ptr<storm::logic::Formula const> JaniParser<ValueType>::parseFormula
                     storm::logic::RewardAccumulation boundRewardAccumulation = parseRewardAccumulation(rbStructure.at("accumulate"), scope.description);
                     bool steps = (boundRewardAccumulation.isStepsSet() || boundRewardAccumulation.isExitSet()) && boundRewardAccumulation.size() == 1;
                     bool time = boundRewardAccumulation.isTimeSet() && boundRewardAccumulation.size() == 1 && !model.isDiscreteTimeModel();
-                    if ((steps || time) && !rewInstRewardModelExpression.containsVariables() &&
-                        storm::utility::isOne(rewInstRewardModelExpression.evaluateAsRational())) {
+                    if ((steps || time) && isConstantOne(rewInstRewardModelExpression)) {
                         tbReferences.emplace_back(steps ? storm::logic::TimeBoundType::Steps : storm::logic::TimeBoundType::Time);
                     } else {
                         std::string rewInstRewardModelName = rewInstRewardModelExpression.toString();
@@ -1695,8 +1700,10 @@ storm::jani::Automaton JaniParser<ValueType>::parseAutomaton(Json const& automat
                             "Rate in edge from '" << sourceLoc << "' in automaton '" << name << "' must have a defing expression.");
             rateExpr = parseExpression(edgeEntry.at("rate").at("exp"), scope.refine("rate expression in edge from '" + sourceLoc));
             STORM_LOG_THROW(rateExpr.hasNumericalType(), storm::exceptions::InvalidJaniException, "Rate '" << rateExpr << "' has not a numerical type.");
-            STORM_LOG_THROW(rateExpr.containsVariables() || rateExpr.evaluateAsRational() > storm::utility::zero<storm::RationalNumber>(),
-                            storm::exceptions::InvalidJaniException, "Only positive rates are allowed but rate '" << rateExpr << " was found.");
+            // Only check rates whose value is known at this point (in contrast to, e.g., function calls)
+            auto const simplifiedRateExpr = rateExpr.simplify();
+            STORM_LOG_THROW(!simplifiedRateExpr.isLiteral() || simplifiedRateExpr.evaluateAsRational() > storm::utility::zero<storm::RationalNumber>(),
+                            storm::exceptions::InvalidJaniException, "Only positive rates are allowed but rate '" << rateExpr << "' was found.");
         }
         // guard
         STORM_LOG_THROW(edgeEntry.count("guard") <= 1, storm::exceptions::InvalidJaniException,

@@ -11,7 +11,7 @@ namespace storm::builder::sparsemodel {
 template<typename Arithmetic>
 class CompiledPrismModel : public CompiledModel<Arithmetic> {
    public:
-    CompiledPrismModel(storm::prism::Program const& program, storm::builder::BuilderOptions const& options);
+    CompiledPrismModel(storm::prism::Program const& program, storm::builder::BuilderOptions const& options, NumberDomain numberDomain = NumberDomain::Reals);
 
     storm::expressions::ExpressionManager& getManager() const override;
     std::string const& getActionName(uint64_t actionIndex) const override;
@@ -20,7 +20,7 @@ class CompiledPrismModel : public CompiledModel<Arithmetic> {
                                                                                std::vector<std::vector<uint64_t>> const& identifierToEdges) const override;
 
     /// Quick check whether the given program is supported (over-approximation).
-    static bool canHandle(storm::prism::Program const& program);
+    static bool canHandle(storm::prism::Program const& program, NumberDomain numberDomain = NumberDomain::Reals);
 
    protected:
     std::vector<storm::expressions::Expression> getInitialStateConstraints() const override;

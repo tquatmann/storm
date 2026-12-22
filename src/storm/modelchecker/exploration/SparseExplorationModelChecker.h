@@ -6,7 +6,6 @@
 
 #include "storm/languages/prism/Program.h"
 
-#include "storm/generator/CompressedState.h"
 #include "storm/generator/VariableInformation.h"
 
 #include "storm/utility/ConstantsComparator.h"
@@ -63,8 +62,8 @@ class SparseExplorationModelChecker : public AbstractModelChecker<ModelType> {
                                     Bounds<StateType, ValueType>& bounds, Statistics<StateType, ValueType>& stats) const;
 
     bool exploreState(StateGeneration<StateType, ValueType>& stateGeneration, StateType const& currentStateId,
-                      storm::generator::CompressedState const& currentState, ExplorationInformation<StateType, ValueType>& explorationInformation,
-                      Bounds<StateType, ValueType>& bounds, Statistics<StateType, ValueType>& stats) const;
+                      ExplorationInformation<StateType, ValueType>& explorationInformation, Bounds<StateType, ValueType>& bounds,
+                      Statistics<StateType, ValueType>& stats) const;
 
     ActionType sampleActionOfState(StateType const& currentStateId, ExplorationInformation<StateType, ValueType> const& explorationInformation,
                                    Bounds<StateType, ValueType>& bounds) const;

@@ -16,14 +16,27 @@
 namespace storm::builder::sparsemodel {
 
 template<typename Arithmetic>
-CompiledPrismModel<Arithmetic>::CompiledPrismModel(storm::prism::Program const& originalProgram, storm::builder::BuilderOptions const& options)
-    : program(std::make_shared<storm::prism::Program const>(originalProgram.substituteConstantsFormulas())) {
-    STORM_LOG_THROW(!program->hasUndefinedConstants(), storm::exceptions::InvalidArgumentException,
-                    "Program still contains these undefined constants: " << program->getUndefinedConstantsAsString() << ".");
-    STORM_LOG_THROW(!program->specifiesSystemComposition(), storm::exceptions::NotSupportedException,
+CompiledPrismModel<Arithmetic>::CompiledPrismModel(storm::prism::Program const& originalProgram, storm::builder::BuilderOptions const& options,
+                                                   NumberDomain numberDomain)
+    : CompiledModel<Arithmetic>(numberDomain), program(std::make_shared<storm::prism::Program const>(originalProgram.substituteConstantsFormulas())) {
+    if (numberDomain == NumberDomain::RationalFunctions) {
+        STORM_LOG_THROW(program->undefinedConstantsAreGraphPreserving(), storm::exceptions::InvalidArgumentException,
+                        "The program contains undefined constants that appear in some places other than update probabilities and reward value expressions, "
+                        "which is not admitted. Undefined constants are: "
+                            << program->getUndefinedConstantsAsString() << ".");
+        std::set<storm::expressions::Variable> parameters;
+        for (auto const& constant : program->getUndefinedConstants()) {
+            parameters.insert(constant.get().getExpressionVariable());
+        }
+        this->setParameters(parameters);
+    } else {
+        STORM_LOG_THROW(!program->hasUndefinedConstants(), storm::exceptions::InvalidArgumentException,
+                        "Program still contains these undefined constants: " << program->getUndefinedConstantsAsString() << ".");
+    }
+    STORM_LOG_THROW(!program->specifiesSystemComposition(), storm::exceptions::WrongFormatException,
                     "The sparse model builder does not support custom system compositions.");
-    STORM_LOG_THROW(!program->hasIntervalUpdates(), storm::exceptions::NotSupportedException,
-                    "The program contains interval updates, which are not supported by the sparse model builder.");
+    STORM_LOG_THROW(numberDomain == NumberDomain::Intervals || !program->hasIntervalUpdates(), storm::exceptions::WrongFormatException,
+                    "The program contains interval updates, which are not supported by the chosen value type.");
     using ModelType = storm::prism::Program::ModelType;
     switch (program->getModelType()) {
         case ModelType::DTMC:
@@ -65,12 +78,12 @@ CompiledPrismModel<Arithmetic>::CompiledPrismModel(storm::prism::Program const& 
 }
 
 template<typename Arithmetic>
-bool CompiledPrismModel<Arithmetic>::canHandle(storm::prism::Program const& program) {
+bool CompiledPrismModel<Arithmetic>::canHandle(storm::prism::Program const& program, NumberDomain numberDomain) {
     using ModelType = storm::prism::Program::ModelType;
     auto const type = program.getModelType();
     return (type == ModelType::DTMC || type == ModelType::CTMC || type == ModelType::MDP || type == ModelType::MA || type == ModelType::POMDP ||
             type == ModelType::SMG) &&
-           !program.specifiesSystemComposition() && !program.hasIntervalUpdates();
+           !program.specifiesSystemComposition() && (numberDomain == NumberDomain::Intervals || !program.hasIntervalUpdates());
 }
 
 template<typename Arithmetic>
@@ -170,7 +183,12 @@ void CompiledPrismModel<Arithmetic>::compileModules() {
             }
             edge.destinationsBegin = static_cast<uint32_t>(this->destinations.size());
             for (auto const& update : command.getUpdates()) {
-                this->beginDestination(0, update.getLikelihoodExpression());
+                if (update.isLikelihoodInterval()) {
+                    auto const& [lower, upper] = update.getLikelihoodExpressionInterval();
+                    this->beginDestination(0, this->compileInterval(lower, upper));
+                } else {
+                    this->beginDestination(0, this->compileNumber(update.getLikelihoodExpression()));
+                }
                 for (auto const& assignment : update.getAssignments()) {
                     this->addAssignment(assignment.getVariable(), assignment.getExpression());
                 }
@@ -248,7 +266,7 @@ void CompiledPrismModel<Arithmetic>::compileRewards(storm::builder::BuilderOptio
             for (auto const& reward : rewardModel.getStateRewards()) {
                 addReward(sum, reward.getStatePredicateExpression(), reward.getRewardValueExpression());
             }
-            compiled.stateReward = this->compileExpression(sum, ValueKind::Real);
+            compiled.stateReward = this->compileNumber(sum);
         }
         if (rewardModel.hasStateActionRewards()) {
             std::vector<storm::expressions::Expression> sums;
@@ -261,7 +279,7 @@ void CompiledPrismModel<Arithmetic>::compileRewards(storm::builder::BuilderOptio
             compiled.actionRewards.emplace(sums.size());
             for (uint64_t action = 0; action < sums.size(); ++action) {
                 if (sums[action].isInitialized()) {
-                    (*compiled.actionRewards)[action] = this->compileExpression(sums[action], ValueKind::Real);
+                    (*compiled.actionRewards)[action] = this->compileNumber(sums[action]);
                 }
             }
         }
@@ -303,13 +321,17 @@ void CompiledPrismModel<Arithmetic>::compileLabelsAndTerminals(storm::builder::B
 
 template<typename Arithmetic>
 void CompiledPrismModel<Arithmetic>::compileObservations() {
-    auto const programVariables = program->getAllExpressionVariables(true);
+    auto const programVariables = program->getAllExpressionVariables(false);
     for (auto const& observationLabel : program->getObservationLabels()) {
         auto const& expression = observationLabel.getStatePredicateExpression();
-        STORM_LOG_THROW(expression.hasBooleanType() || expression.hasIntegerType(), storm::exceptions::NotSupportedException,
-                        "The observation '" << observationLabel.getName() << "' is neither Boolean nor integer.");
         CompiledObservation observation;
-        observation.expression = this->compileExpression(expression, expression.hasBooleanType() ? ValueKind::Bool : ValueKind::Int);
+        observation.name = observationLabel.getName();
+        observation.expression = this->compileExpression(expression, std::nullopt);
+        // Do not use the type of the expression: x/2 has an integer type although its values might not be integral.
+        storm::expressions::Type const type =
+            observation.expression.kind == ValueKind::Bool
+                ? getManager().getBooleanType()
+                : (observation.expression.kind == ValueKind::Int ? getManager().getIntegerType() : getManager().getRationalType());
         if (this->buildObservationValuations) {
             auto const& name = observationLabel.getName();
             if (getManager().hasVariable(name)) {
@@ -319,11 +341,15 @@ void CompiledPrismModel<Arithmetic>::compileObservations() {
                 bool const isSameVariable =
                     expression.isVariable() && expression.getBaseExpression().asVariableExpression().getVariable() == observation.variable;
                 bool const isOtherVariable = !isSameVariable && programVariables.contains(observation.variable);
-                STORM_LOG_THROW(!isOtherVariable && observation.variable.getType() == expression.getType(), storm::exceptions::NotSupportedException,
-                                "Observation valuations are not supported since the name of the observation '" << name
-                                                                                                              << "' also refers to a different variable or formula.");
+                STORM_LOG_THROW(
+                    !isOtherVariable, storm::exceptions::NotSupportedException,
+                    "Observation valuations are not supported since the name of the observation '" << name << "' also refers to a different variable.");
+                STORM_LOG_THROW(observation.variable.getType() == type, storm::exceptions::NotSupportedException,
+                                "Observation valuations are not supported since the name of the observation '"
+                                    << name << "' also refers to a variable or formula of type " << observation.variable.getType() << " instead of " << type
+                                    << ".");
             } else {
-                observation.variable = getManager().declareVariable(name, expression.getType());
+                observation.variable = getManager().declareVariable(name, type);
             }
         }
         this->observations.push_back(std::move(observation));
@@ -353,8 +379,7 @@ std::shared_ptr<storm::storage::sparse::ChoiceOrigins> CompiledPrismModel<Arithm
     for (uint64_t id = 0; id < identifierToEdges.size(); ++id) {
         identifierToCommandSet[id].insert(boost::container::ordered_unique_range, identifierToEdges[id].begin(), identifierToEdges[id].end());
     }
-    return std::make_shared<PrismChoiceOrigins>(program, std::vector<uint_fast64_t>(identifiers.begin(), identifiers.end()),
-                                                std::move(identifierToCommandSet));
+    return std::make_shared<PrismChoiceOrigins>(program, std::vector<uint_fast64_t>(identifiers.begin(), identifiers.end()), std::move(identifierToCommandSet));
 }
 
 template class CompiledPrismModel<DefaultArithmetic>;
