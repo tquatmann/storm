@@ -1,4 +1,4 @@
-#include "storm/builder/janisparse/JaniSparseModelBuilder.h"
+#include "storm/builder/sparsemodel/SparseModelBuilder.h"
 
 #include <algorithm>
 #include <atomic>
@@ -11,21 +11,23 @@
 #include <unordered_map>
 
 #include "storm/adapters/RationalNumberAdapter.h"
-#include "storm/builder/janisparse/CompiledModel.h"
-#include "storm/builder/janisparse/StateExpander.h"
-#include "storm/builder/janisparse/StateStorage.h"
+#include "storm/builder/sparsemodel/CompiledJaniModel.h"
+#include "storm/builder/sparsemodel/CompiledModel.h"
+#include "storm/builder/sparsemodel/CompiledPrismModel.h"
+#include "storm/builder/sparsemodel/StateExpander.h"
+#include "storm/builder/sparsemodel/StateStorage.h"
 #include "storm/exceptions/AbortException.h"
 #include "storm/exceptions/InvalidSettingsException.h"
+#include "storm/exceptions/NotSupportedException.h"
 #include "storm/exceptions/WrongFormatException.h"
-#include "storm/languages/jani/Model.h"
+#include "storm/languages/SymbolicModelDescription.h"
 #include "storm/models/sparse/ChoiceLabeling.h"
 #include "storm/models/sparse/StandardRewardModel.h"
 #include "storm/models/sparse/StateLabeling.h"
 #include "storm/settings/SettingsManager.h"
 #include "storm/settings/modules/BuildSettings.h"
-#include "storm/storage/BoostTypes.h"
 #include "storm/storage/SparseMatrix.h"
-#include "storm/storage/sparse/JaniChoiceOrigins.h"
+#include "storm/storage/sparse/ChoiceOrigins.h"
 #include "storm/storage/sparse/ModelComponents.h"
 #include "storm/storage/valuations/ValuationDescriptionBuilder.h"
 #include "storm/storage/valuations/Valuations.h"
@@ -37,7 +39,7 @@
 
 namespace storm::builder {
 
-namespace janisparse {
+namespace sparsemodel {
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -54,7 +56,7 @@ struct ExplorationResult {
     bool rowsInGenerationOrder{false};     // if true, rows are neither sorted nor merged
     std::vector<uint32_t> initialStates;  // ids, unique, in enumeration order
     uint64_t numberOfStates{0};
-    std::vector<char> stateBytes;  // packed valuations of all states (by id), only if state valuations are requested
+    std::vector<char> stateBytes;  // packed valuations of all states (by id), only for state valuations and observations
     std::optional<uint32_t> outOfBoundsState;
     uint64_t storageBytes{0};
 };
@@ -66,7 +68,7 @@ constexpr bool hasGate = requires(Storage& s) {
 };
 
 template<typename Arithmetic>
-bool useExactTags(CompiledModel<Arithmetic> const& cm, JaniSparseBuilderSettings const& settings) {
+bool useExactTags(CompiledModel<Arithmetic> const& cm, SparseModelBuilderSettings const& settings) {
     return settings.exactTags && cm.getLayout().getNumberOfBits() <= 32;
 }
 
@@ -74,8 +76,8 @@ template<typename Arithmetic>
 void initSegment(MatrixSegment<typename Arithmetic::Real>& segment, CompiledModel<Arithmetic> const& cm) {
     uint64_t numStateRewardModels = 0, numActionRewardModels = 0;
     for (auto const& rm : cm.rewardModels) {
-        numStateRewardModels += rm.hasStateRewards ? 1 : 0;
-        numActionRewardModels += rm.hasActionRewards ? 1 : 0;
+        numStateRewardModels += rm.hasStateRewards() ? 1 : 0;
+        numActionRewardModels += rm.hasActionRewards() ? 1 : 0;
     }
     segment.init(numStateRewardModels, numActionRewardModels, (cm.labels.size() + 7) / 8);
 }
@@ -88,7 +90,7 @@ void extractStates(CompiledModel<Arithmetic> const& cm, Storage const& storage, 
     if (cm.addOutOfBoundsState) {
         result.outOfBoundsState = storage.find(outOfBoundsState.data());
     }
-    if (cm.buildStateValuations) {
+    if (cm.buildStateValuations || cm.kind == ModelKind::Pomdp) {
         uint64_t const bytes = cm.getLayout().getNumberOfBytes();
         result.stateBytes.resize(result.numberOfStates * bytes);
         static_assert(std::endian::native == std::endian::little, "Packed states are only compatible with valuations on little endian machines.");
@@ -98,11 +100,11 @@ void extractStates(CompiledModel<Arithmetic> const& cm, Storage const& storage, 
     }
 }
 
-template<typename Arithmetic, unsigned Words>
-void throwDeadlock(StateExpander<Arithmetic, Words> const& expander, uint64_t const* state) {
+template<typename Arithmetic>
+void throwDeadlock(CompiledModel<Arithmetic> const& cm, uint64_t const* state) {
     STORM_LOG_THROW(false, storm::exceptions::WrongFormatException,
-                    "Error while creating sparse model from JANI model: found deadlock state (" << expander.stateToString(state)
-                                                                                                << "). For fixing these, please provide the appropriate option.");
+                    "Error while creating sparse model from " << cm.getLanguageName() << " model: found deadlock state (" << cm.stateToString(state)
+                                                              << "). For fixing these, please provide the appropriate option.");
 }
 
 /*!
@@ -110,7 +112,7 @@ void throwDeadlock(StateExpander<Arithmetic, Words> const& expander, uint64_t co
  * transition matrix. In DFS order, row groups are in exploration order and are renumbered afterwards.
  */
 template<typename Arithmetic, unsigned Words>
-ExplorationResult<typename Arithmetic::Real> exploreSequentially(CompiledModel<Arithmetic> const& cm, JaniSparseBuilderSettings const& settings) {
+ExplorationResult<typename Arithmetic::Real> exploreSequentially(CompiledModel<Arithmetic> const& cm, SparseModelBuilderSettings const& settings) {
     ExplorationResult<typename Arithmetic::Real> result;
     SequentialStateStorage<Words> storage(cm.getLayout().getNumberOfWords(), 0, useExactTags(cm, settings));
     storage.setMaximalNumberOfStates(settings.maximalNumberOfStates);
@@ -164,7 +166,7 @@ ExplorationResult<typename Arithmetic::Real> exploreSequentially(CompiledModel<A
         segment.reserveAhead(1, 256, 4096);
         expander.explore(id, state, segment, idOf, expand);
         if (!settings.fixDeadlocks && (segment.stateFlags.back() & stateflags::Deadlock)) {
-            throwDeadlock(expander, state);
+            throwDeadlock(cm, state);
         }
         if ((++explored & 0xFFFF) == 0 && storm::utility::resources::isTerminate()) {
             STORM_LOG_THROW(false, storm::exceptions::AbortException, "Aborted in state space exploration after " << explored << " states.");
@@ -258,7 +260,7 @@ class SegmentCommitter {
  * The result of a batch is a matrix segment which is committed to the global matrix in the order of the ids.
  */
 template<typename Arithmetic, unsigned Words, typename Storage>
-ExplorationResult<typename Arithmetic::Real> exploreInParallel(CompiledModel<Arithmetic> const& cm, JaniSparseBuilderSettings const& settings,
+ExplorationResult<typename Arithmetic::Real> exploreInParallel(CompiledModel<Arithmetic> const& cm, SparseModelBuilderSettings const& settings,
                                                                uint64_t numThreads) {
     using Real = typename Arithmetic::Real;
     ExplorationResult<Real> result;
@@ -335,7 +337,7 @@ ExplorationResult<typename Arithmetic::Real> exploreInParallel(CompiledModel<Ari
                         uint64_t const* state = storage.get(id);
                         expander.explore(static_cast<uint32_t>(id), state, segment, idOf, expand);
                         if (!settings.fixDeadlocks && (segment.stateFlags.back() & stateflags::Deadlock)) {
-                            throwDeadlock(expander, state);
+                            throwDeadlock(cm, state);
                         }
                     }
                     committer.submit(std::move(segment));
@@ -414,9 +416,9 @@ ExplorationResult<typename Arithmetic::Real> exploreInParallel(CompiledModel<Ari
 }
 
 template<typename Arithmetic, unsigned Words>
-ExplorationResult<typename Arithmetic::Real> exploreWithStateSize(CompiledModel<Arithmetic> const& cm, JaniSparseBuilderSettings const& settings,
+ExplorationResult<typename Arithmetic::Real> exploreWithStateSize(CompiledModel<Arithmetic> const& cm, SparseModelBuilderSettings const& settings,
                                                                   uint64_t numThreads) {
-    using Kind = JaniSparseBuilderSettings::StorageKind;
+    using Kind = SparseModelBuilderSettings::StorageKind;
     Kind kind = settings.storage;
     if (kind == Kind::Auto) {
         kind = numThreads == 1 ? Kind::Sequential : Kind::Sharded;  // sharded was faster and leaner than lock-free in our experiments
@@ -434,7 +436,7 @@ ExplorationResult<typename Arithmetic::Real> exploreWithStateSize(CompiledModel<
 }
 
 template<typename Arithmetic>
-ExplorationResult<typename Arithmetic::Real> explore(CompiledModel<Arithmetic> const& cm, JaniSparseBuilderSettings const& settings, uint64_t numThreads) {
+ExplorationResult<typename Arithmetic::Real> explore(CompiledModel<Arithmetic> const& cm, SparseModelBuilderSettings const& settings, uint64_t numThreads) {
     if (!settings.forceGenericStateSize) {
         switch (cm.getLayout().getNumberOfWords()) {
             case 1:
@@ -452,11 +454,30 @@ ExplorationResult<typename Arithmetic::Real> explore(CompiledModel<Arithmetic> c
     return exploreWithStateSize<Arithmetic, 0>(cm, settings, numThreads);
 }
 
-template<typename Arithmetic>
+/// Converts the given vector. If the types coincide, the vector is just moved.
+template<typename Target, typename Source>
+std::vector<Target> convertVector(std::vector<Source>&& source) {
+    if constexpr (std::is_same_v<Target, Source>) {
+        return std::move(source);
+    } else {
+        std::vector<Target> result;
+        result.reserve(source.size());
+        for (auto const& value : source) {
+            result.push_back(storm::utility::convertNumber<Target>(value));
+        }
+        std::vector<Source>().swap(source);
+        return result;
+    }
+}
+
+/*!
+ * Creates the model from the result of the exploration.
+ * @tparam ValueType The value type of the model, which may differ from the type of the numbers used during exploration.
+ */
+template<typename Arithmetic, typename ValueType>
 class Assembler {
    public:
     using Real = typename Arithmetic::Real;
-    using ValueType = Real;
     using index_type = storm::storage::SparseMatrixIndexType;
 
     Assembler(CompiledModel<Arithmetic> const& cm, ExplorationResult<Real>& result) : cm(cm), result(result), numStates(result.numberOfStates) {
@@ -489,6 +510,11 @@ class Assembler {
             choiceOrigins = buildChoiceOrigins(numRows);
         }
         std::optional<storm::storage::sparse::Valuations> stateValuations;
+        std::optional<std::vector<uint32_t>> observabilityClasses;
+        std::optional<storm::storage::sparse::Valuations> observationValuations;
+        if (cm.kind == ModelKind::Pomdp) {
+            std::tie(observabilityClasses, observationValuations) = buildObservations();
+        }
         if (cm.buildStateValuations) {
             stateValuations = buildStateValuations();
         }
@@ -504,7 +530,8 @@ class Assembler {
         } else {
             STORM_LOG_ASSERT(numRows == numStates, "Deterministic model has multiple choices in a state.");
         }
-        storm::storage::SparseMatrix<ValueType> matrix(numStates, std::move(segment.rowIndications), std::move(segment.entries), std::move(groups));
+        storm::storage::SparseMatrix<ValueType> matrix(numStates, std::move(segment.rowIndications), convertEntries(std::move(segment.entries)), std::move(groups));
+        auto statePlayers = std::move(segment.statePlayers);
         segment = MatrixSegment<Real>();
 
         storm::storage::sparse::ModelComponents<ValueType> components(std::move(matrix), std::move(labeling), std::move(rewardModels),
@@ -512,12 +539,18 @@ class Assembler {
         components.choiceLabeling = std::move(choiceLabeling);
         components.choiceOrigins = std::move(choiceOrigins);
         components.stateValuations = std::move(stateValuations);
+        components.observabilityClasses = std::move(observabilityClasses);
+        components.observationValuations = std::move(observationValuations);
+        if (cm.kind == ModelKind::Smg) {
+            components.statePlayerIndications = std::move(statePlayers);
+            components.playerNameToIndexMap = cm.playerNameToIndex;
+        }
         if constexpr (!Arithmetic::IsExact) {
             if (cm.stochasticTolerance != 0.0) {
                 components.stochasticTolerance = cm.stochasticTolerance;
             }
         }
-        storm::models::ModelType type;
+        storm::models::ModelType type = storm::models::ModelType::Dtmc;
         switch (cm.kind) {
             case ModelKind::Dtmc:
                 type = storm::models::ModelType::Dtmc;
@@ -529,14 +562,36 @@ class Assembler {
                 type = storm::models::ModelType::Mdp;
                 break;
             case ModelKind::Ma:
-            default:
                 type = storm::models::ModelType::MarkovAutomaton;
+                break;
+            case ModelKind::Pomdp:
+                type = storm::models::ModelType::Pomdp;
+                break;
+            case ModelKind::Smg:
+                type = storm::models::ModelType::Smg;
                 break;
         }
         return storm::utility::builder::buildModelFromComponents<ValueType>(type, std::move(components));
     }
 
    private:
+    using RealEntries = decltype(MatrixSegment<Real>::entries);
+    using ValueEntries = decltype(MatrixSegment<ValueType>::entries);
+
+    static ValueEntries convertEntries(RealEntries&& entries) {
+        if constexpr (std::is_same_v<Real, ValueType>) {
+            return std::move(entries);
+        } else {
+            ValueEntries result;
+            result.reserve(entries.size());
+            for (auto const& entry : entries) {
+                result.emplace_back(entry.getColumn(), storm::utility::convertNumber<ValueType>(entry.getValue()));
+            }
+            RealEntries().swap(entries);
+            return result;
+        }
+    }
+
     inline uint32_t toFinal(uint32_t id) const {
         return idToFinal.empty() ? id : idToFinal[id];
     }
@@ -632,6 +687,9 @@ class Assembler {
             uint64_t const group = rowGroupOf(finalToId[f]);
             permuted.rowGroupIndices.push_back(permuted.rowIndications.size());
             permuted.stateFlags.push_back(segment.stateFlags[group]);
+            if (!segment.statePlayers.empty()) {
+                permuted.statePlayers.push_back(segment.statePlayers[group]);
+            }
             for (uint64_t r = 0; r < segment.stateRewards.size(); ++r) {
                 permuted.stateRewards[r].push_back(segment.stateRewards[r][group]);
             }
@@ -723,11 +781,11 @@ class Assembler {
         uint64_t stateRewardIndex = 0, actionRewardIndex = 0;
         for (auto const& rm : cm.rewardModels) {
             std::optional<std::vector<ValueType>> stateRewards, actionRewards;
-            if (rm.hasStateRewards) {
-                stateRewards = std::move(segment.stateRewards[stateRewardIndex++]);
+            if (rm.hasStateRewards()) {
+                stateRewards = convertVector<ValueType>(std::move(segment.stateRewards[stateRewardIndex++]));
             }
-            if (rm.hasActionRewards) {
-                actionRewards = std::move(segment.choiceRewards[actionRewardIndex++]);
+            if (rm.hasActionRewards()) {
+                actionRewards = convertVector<ValueType>(std::move(segment.choiceRewards[actionRewardIndex++]));
             }
             rewardModels.emplace(rm.name, storm::models::sparse::StandardRewardModel<ValueType>(std::move(stateRewards), std::move(actionRewards)));
         }
@@ -764,8 +822,8 @@ class Assembler {
 
     std::shared_ptr<storm::storage::sparse::ChoiceOrigins> buildChoiceOrigins(uint64_t numRows) const {
         auto const& segment = result.matrix;
-        using EdgeIndexSet = storm::storage::sparse::JaniChoiceOrigins::EdgeIndexSet;
-        std::vector<uint_fast64_t> identifiers(numRows, 0);
+        STORM_LOG_ASSERT(storm::storage::sparse::ChoiceOrigins::getIdentifierForChoicesWithNoOrigin() == 0, "Unexpected identifier.");
+        std::vector<uint64_t> identifiers(numRows, 0);
         std::map<std::vector<uint64_t>, uint64_t> setToIdentifier;
         setToIdentifier.emplace(std::vector<uint64_t>(), 0);
         std::vector<uint64_t> current;
@@ -774,22 +832,110 @@ class Assembler {
             current.assign(segment.choiceOriginPool.begin() + segment.choiceOriginBegin[r], segment.choiceOriginPool.begin() + end);
             identifiers[r] = setToIdentifier.try_emplace(current, setToIdentifier.size()).first->second;
         }
-        std::vector<EdgeIndexSet> identifierToEdgeIndexSet(setToIdentifier.size());
+        std::vector<std::vector<uint64_t>> identifierToEdges(setToIdentifier.size());
         for (auto const& [set, id] : setToIdentifier) {
-            identifierToEdgeIndexSet[id].insert(boost::container::ordered_unique_range, set.begin(), set.end());
+            identifierToEdges[id] = set;
         }
-        return std::make_shared<storm::storage::sparse::JaniChoiceOrigins>(cm.getPreprocessedModelPointer(), std::move(identifiers),
-                                                                           std::move(identifierToEdgeIndexSet));
+        return cm.createChoiceOrigins(std::move(identifiers), identifierToEdges);
+    }
+
+    /*!
+     * States with the same values for all observable variables and expressions get the same observation. Observations are numbered in the order of the
+     * first state that has this observation.
+     */
+    std::pair<std::vector<uint32_t>, std::optional<storm::storage::sparse::Valuations>> buildObservations() const {
+        auto const& layout = cm.getLayout();
+        uint64_t const numWords = layout.getNumberOfWords();
+        uint64_t const layoutBytes = layout.getNumberOfBytes();
+        std::vector<uint64_t> mask(numWords + 1, 0);
+        for (uint64_t i = 0; i < layout.getVariables().size(); ++i) {
+            if (layout.isObservable(i)) {
+                layout.getVariable(i).writeRaw(mask.data(), layout.getVariable(i).mask);
+            }
+        }
+
+        CompiledExpressionEvaluator<Arithmetic> evaluator(cm.expressionCode);
+        std::vector<uint32_t> classes(numStates);
+        std::map<std::vector<uint64_t>, uint32_t> observationToClass;
+        std::vector<std::vector<uint64_t>> observationOfClass;
+        std::vector<uint64_t> state(numWords + 1, 0);
+        std::vector<uint64_t> observation(numWords + cm.observations.size());
+        for (uint64_t s = 0; s < numStates; ++s) {
+            std::memcpy(state.data(), result.stateBytes.data() + uint64_t(toId(s)) * layoutBytes, layoutBytes);
+            for (uint64_t w = 0; w < numWords; ++w) {
+                observation[w] = state[w] & mask[w];
+            }
+            EvaluationContext<Arithmetic> const context{state.data(), cm.transientDefaults.data()};
+            for (uint64_t o = 0; o < cm.observations.size(); ++o) {
+                observation[numWords + o] = static_cast<uint64_t>(evaluator.evaluateInt(cm.observations[o].expression, context));
+            }
+            auto const [it, isNew] = observationToClass.try_emplace(observation, static_cast<uint32_t>(observationOfClass.size()));
+            if (isNew && cm.buildObservationValuations) {
+                observationOfClass.push_back(observation);
+            } else if (isNew) {
+                observationOfClass.emplace_back();  // only the number of classes is relevant
+            }
+            classes[s] = it->second;
+        }
+
+        std::optional<storm::storage::sparse::Valuations> valuations;
+        if (cm.buildObservationValuations) {
+            auto const manager = cm.getManager().getSharedPointer();
+            storm::storage::sparse::ValuationDescriptionBuilder builder(manager);
+            for (uint64_t i = 0; i < layout.getVariables().size(); ++i) {
+                auto const& variable = layout.getVariable(i);
+                if (layout.isObservable(i)) {
+                    if (variable.encoding == PackedVariable::Encoding::Bool) {
+                        builder.addBooleanVariable(variable.variable);
+                    } else {
+                        builder.addIntegerVariable(variable.variable, variable.lower, variable.upper);
+                    }
+                }
+            }
+            for (auto const& o : cm.observations) {
+                if (o.expression.kind == ValueKind::Bool) {
+                    builder.addBooleanVariable(o.variable);
+                } else {
+                    builder.addIntegerVariable(o.variable, std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max());
+                }
+            }
+            storm::storage::sparse::ValuationsStorage storage(builder.buildClassDescription(), manager);
+            storage.resize(observationOfClass.size());
+            for (uint64_t c = 0; c < observationOfClass.size(); ++c) {
+                for (uint64_t i = 0; i < layout.getVariables().size(); ++i) {
+                    auto const& variable = layout.getVariable(i);
+                    if (layout.isObservable(i)) {
+                        writeIntegerOrBoolean(storage, c, variable.variable, variable.encoding == PackedVariable::Encoding::Bool,
+                                              variable.read(observationOfClass[c].data()));
+                    }
+                }
+                for (uint64_t o = 0; o < cm.observations.size(); ++o) {
+                    writeIntegerOrBoolean(storage, c, cm.observations[o].variable, cm.observations[o].expression.kind == ValueKind::Bool,
+                                          static_cast<int64_t>(observationOfClass[c][numWords + o]));
+                }
+            }
+            valuations.emplace(std::move(storage));
+        }
+        return {std::move(classes), std::move(valuations)};
+    }
+
+    static void writeIntegerOrBoolean(storm::storage::sparse::ValuationsStorage& storage, uint64_t entity, storm::expressions::Variable const& variable,
+                                      bool isBoolean, int64_t value) {
+        if (isBoolean) {
+            storage.writeValue(entity, variable, value != 0);
+        } else {
+            storage.writeValue(entity, variable, value);
+        }
     }
 
     storm::storage::sparse::Valuations buildStateValuations() {
         auto const& layout = cm.getLayout();
-        auto manager = cm.getPreprocessedModel().getManager().getSharedPointer();
+        auto manager = cm.getManager().getSharedPointer();
         storm::storage::sparse::ValuationDescriptionBuilder builder(manager);
-        builder.addVariables(layout.getValuationDescription(), true);
-        for (uint64_t slot = 0; slot < cm.transientSlots.size(); ++slot) {
-            auto const& var = cm.transientSlots.getVariable(slot);
-            switch (cm.transientSlots.getKind(slot)) {
+        builder.addVariables(layout.getDescription(), true);
+        for (uint64_t slot = 0; slot < cm.transientVariables.size(); ++slot) {
+            auto const& var = cm.transientVariables.getVariable(slot);
+            switch (cm.transientVariables.getKind(slot)) {
                 case ValueKind::Bool:
                     builder.addBooleanVariable(var);
                     break;
@@ -823,9 +969,9 @@ class Assembler {
             }
         }
         storm::storage::sparse::ValuationsStorage storage(numStates, description, std::move(bytes), manager);
-        if (cm.transientSlots.size() > 0) {
+        if (cm.transientVariables.size() > 0) {
             // The values of transient variables in a state are given by the transient values of the locations (or their initial values).
-            Evaluator<Arithmetic> evaluator(cm.program);
+            CompiledExpressionEvaluator<Arithmetic> evaluator(cm.expressionCode);
             std::vector<uint64_t> state(layout.getNumberOfWords() + 1, 0);
             std::vector<typename Arithmetic::Value> transients(cm.transientDefaults);
             for (uint64_t s = 0; s < numStates; ++s) {
@@ -840,9 +986,9 @@ class Assembler {
                         transients[assignment.index] = evaluator.evaluate(assignment.value, ctx);
                     }
                 }
-                for (uint64_t slot = 0; slot < cm.transientSlots.size(); ++slot) {
-                    auto const& var = cm.transientSlots.getVariable(slot);
-                    switch (cm.transientSlots.getKind(slot)) {
+                for (uint64_t slot = 0; slot < cm.transientVariables.size(); ++slot) {
+                    auto const& var = cm.transientVariables.getVariable(slot);
+                    switch (cm.transientVariables.getKind(slot)) {
                         case ValueKind::Bool:
                             storage.writeValue(s, var, Arithmetic::toBool(transients[slot]));
                             break;
@@ -870,23 +1016,12 @@ class Assembler {
     std::vector<uint32_t> idToFinal, finalToId;  // empty if final index == id
 };
 
-template<typename ValueType>
-struct ArithmeticFor;
-template<>
-struct ArithmeticFor<double> {
-    using type = DefaultArithmetic;
-};
-template<>
-struct ArithmeticFor<storm::RationalNumber> {
-    using type = ExactArithmetic;
-};
-
 }  // namespace
-}  // namespace janisparse
+}  // namespace sparsemodel
 
-std::string JaniSparseBuilderStatistics::toString() const {
+std::string SparseModelBuilderStatistics::toString() const {
     std::stringstream ss;
-    ss << "JANI sparse builder statistics:\n";
+    ss << "Sparse model builder statistics:\n";
     ss << "  preprocessing/compilation: " << preprocessingSeconds << "s\n";
     ss << "  exploration:               " << explorationSeconds << "s (" << threads << " thread(s))\n";
     ss << "  assembly:                  " << assemblySeconds << "s\n";
@@ -897,12 +1032,12 @@ std::string JaniSparseBuilderStatistics::toString() const {
     return ss.str();
 }
 
-JaniSparseBuilderSettings JaniSparseBuilderSettings::fromGlobalSettings() {
-    JaniSparseBuilderSettings result;
+SparseModelBuilderSettings SparseModelBuilderSettings::fromGlobalSettings() {
+    SparseModelBuilderSettings result;
     auto const& buildSettings = storm::settings::getModule<storm::settings::modules::BuildSettings>();
-    result.numberOfThreads = buildSettings.getJaniBuilderThreads();
-    result.canonicalStateOrder = buildSettings.isJaniBuilderCanonicalOrderSet();
-    std::string const storage = buildSettings.getJaniBuilderStorage();
+    result.numberOfThreads = buildSettings.getSparseBuilderThreads();
+    result.canonicalStateOrder = buildSettings.isSparseBuilderCanonicalOrderSet();
+    std::string const storage = buildSettings.getSparseBuilderStorage();
     if (storage == "sequential") {
         result.storage = StorageKind::Sequential;
     } else if (storage == "sharded") {
@@ -912,33 +1047,51 @@ JaniSparseBuilderSettings JaniSparseBuilderSettings::fromGlobalSettings() {
     } else {
         result.storage = StorageKind::Auto;
     }
-    result.forceGenericStateSize = buildSettings.isJaniBuilderGenericStateSizeSet();
-    result.inOrderCommit = buildSettings.getJaniBuilderCommitMode() == "online";
-    result.exactTags = !buildSettings.isJaniBuilderNoExactTagsSet();
-    result.printStatistics = buildSettings.isJaniBuilderStatisticsSet();
+    result.forceGenericStateSize = buildSettings.isSparseBuilderGenericStateSizeSet();
+    result.inOrderCommit = buildSettings.getSparseBuilderCommitMode() == "online";
+    result.exactTags = !buildSettings.isSparseBuilderNoExactTagsSet();
+    result.printStatistics = buildSettings.isSparseBuilderStatisticsSet();
     if (buildSettings.isExplorationOrderSet()) {
         result.explorationOrder = buildSettings.getExplorationOrder();
     }
     if (buildSettings.isExplorationStateLimitSet()) {
         result.explorationStateLimit = buildSettings.getExplorationStateLimit();
     }
+    result.exactArithmetic = buildSettings.isPedanticSet();
     result.fixDeadlocks = !buildSettings.isDontFixDeadlocksSet();
     return result;
 }
 
 template<typename ValueType>
-JaniSparseModelBuilder<ValueType>::JaniSparseModelBuilder(storm::jani::Model const& model, BuilderOptions const& options,
-                                                          JaniSparseBuilderSettings const& settings)
+SparseModelBuilder<ValueType>::SparseModelBuilder(storm::languages::SymbolicModelDescription const& model, BuilderOptions const& options,
+                                                  SparseModelBuilderSettings const& settings)
     : model(model), options(options), settings(settings) {
     // Intentionally left empty
 }
 
 template<typename ValueType>
-std::shared_ptr<storm::models::sparse::Model<ValueType>> JaniSparseModelBuilder<ValueType>::build() {
-    using Arithmetic = typename janisparse::ArithmeticFor<ValueType>::type;
-    auto start = janisparse::Clock::now();
-    janisparse::CompiledModel<Arithmetic> cm(model, options);
-    statistics.preprocessingSeconds = janisparse::secondsSince(start);
+std::shared_ptr<storm::models::sparse::Model<ValueType>> SparseModelBuilder<ValueType>::build() {
+    if constexpr (std::is_same_v<ValueType, double>) {
+        if (!settings.exactArithmetic) {
+            return buildWithArithmetic<sparsemodel::DefaultArithmetic>();
+        }
+    }
+    return buildWithArithmetic<sparsemodel::ExactArithmetic>();
+}
+
+template<typename ValueType>
+template<typename Arithmetic>
+std::shared_ptr<storm::models::sparse::Model<ValueType>> SparseModelBuilder<ValueType>::buildWithArithmetic() {
+    auto start = sparsemodel::Clock::now();
+    std::unique_ptr<sparsemodel::CompiledModel<Arithmetic>> compiledModel;
+    if (model.isJaniModel()) {
+        compiledModel = std::make_unique<sparsemodel::CompiledJaniModel<Arithmetic>>(model.asJaniModel(), options);
+    } else {
+        STORM_LOG_THROW(model.isPrismProgram(), storm::exceptions::NotSupportedException, "Can not build a sparse model from this model description.");
+        compiledModel = std::make_unique<sparsemodel::CompiledPrismModel<Arithmetic>>(model.asPrismProgram(), options);
+    }
+    auto const& cm = *compiledModel;
+    statistics.preprocessingSeconds = sparsemodel::secondsSince(start);
     statistics.wordsPerState = cm.getLayout().getNumberOfWords();
     statistics.bitsPerState = cm.getLayout().getNumberOfBits();
 
@@ -952,21 +1105,21 @@ std::shared_ptr<storm::models::sparse::Model<ValueType>> JaniSparseModelBuilder<
     statistics.threads = numThreads;
 
     // In the sequential BFS case, the ids are already canonical. Otherwise, we renumber on request.
-    bool const sequential = numThreads == 1 && settings.storage != JaniSparseBuilderSettings::StorageKind::Sharded &&
-                            settings.storage != JaniSparseBuilderSettings::StorageKind::LockFree;
-    JaniSparseBuilderSettings effectiveSettings = settings;
+    bool const sequential = numThreads == 1 && settings.storage != SparseModelBuilderSettings::StorageKind::Sharded &&
+                            settings.storage != SparseModelBuilderSettings::StorageKind::LockFree;
+    SparseModelBuilderSettings effectiveSettings = settings;
     effectiveSettings.canonicalStateOrder = settings.canonicalStateOrder && !(sequential && settings.explorationOrder == ExplorationOrder::Bfs);
 
-    start = janisparse::Clock::now();
-    auto explorationResult = janisparse::explore(cm, effectiveSettings, numThreads);
-    statistics.explorationSeconds = janisparse::secondsSince(start);
+    start = sparsemodel::Clock::now();
+    auto explorationResult = sparsemodel::explore(cm, effectiveSettings, numThreads);
+    statistics.explorationSeconds = sparsemodel::secondsSince(start);
     statistics.stateStorageBytes = explorationResult.storageBytes;
     statistics.explorationBufferBytes = explorationResult.matrix.memoryInBytes();
 
-    start = janisparse::Clock::now();
-    janisparse::Assembler<Arithmetic> assembler(cm, explorationResult);
+    start = sparsemodel::Clock::now();
+    sparsemodel::Assembler<Arithmetic, ValueType> assembler(cm, explorationResult);
     auto result = assembler.assemble(effectiveSettings.canonicalStateOrder);
-    statistics.assemblySeconds = janisparse::secondsSince(start);
+    statistics.assemblySeconds = sparsemodel::secondsSince(start);
     statistics.numberOfStates = result->getNumberOfStates();
     statistics.numberOfChoices = result->getNumberOfChoices();
     statistics.numberOfTransitions = result->getNumberOfTransitions();
@@ -977,22 +1130,14 @@ std::shared_ptr<storm::models::sparse::Model<ValueType>> JaniSparseModelBuilder<
 }
 
 template<typename ValueType>
-bool JaniSparseModelBuilder<ValueType>::canHandle(storm::jani::Model const& model) {
-    if (model.getModelType() != storm::jani::ModelType::DTMC && model.getModelType() != storm::jani::ModelType::CTMC &&
-        model.getModelType() != storm::jani::ModelType::MDP && model.getModelType() != storm::jani::ModelType::MA) {
-        return false;
+bool SparseModelBuilder<ValueType>::canHandle(storm::languages::SymbolicModelDescription const& model) {
+    if (model.isJaniModel()) {
+        return sparsemodel::CompiledJaniModel<sparsemodel::ExactArithmetic>::canHandle(model.asJaniModel());
     }
-    auto features = model.getModelFeatures();
-    features.remove(storm::jani::ModelFeature::Arrays);
-    features.remove(storm::jani::ModelFeature::DerivedOperators);
-    features.remove(storm::jani::ModelFeature::Functions);
-    features.remove(storm::jani::ModelFeature::StateExitRewards);
-    features.remove(storm::jani::ModelFeature::MultiObjectiveProperties);
-    features.remove(storm::jani::ModelFeature::TrigonometricFunctions);
-    return features.empty();
+    return model.isPrismProgram() && sparsemodel::CompiledPrismModel<sparsemodel::ExactArithmetic>::canHandle(model.asPrismProgram());
 }
 
-template class JaniSparseModelBuilder<double>;
-template class JaniSparseModelBuilder<storm::RationalNumber>;
+template class SparseModelBuilder<double>;
+template class SparseModelBuilder<storm::RationalNumber>;
 
 }  // namespace storm::builder

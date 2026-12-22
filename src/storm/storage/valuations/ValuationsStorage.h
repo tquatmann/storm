@@ -228,6 +228,16 @@ class ValuationsStorage {
     typename storm::umb::UmbModel::Valuation getRawUmbData() const;
 
     /*!
+     * @return A view on the packed valuations of all entities (in the UMB format). The view is invalidated when this object is modified.
+     */
+    std::span<char const> getRawValuations() const;
+
+    /*!
+     * @return A view on the class index of each entity. Empty if there is just one class.
+     */
+    std::span<uint32_t const> getEntityToClassMapping() const;
+
+    /*!
      * Resizes the entity count to @p newEntityCount.
      * When growing, new entities are appended to @p classIndex and initialized with default
      * values (lower bound for integers, false for booleans, etc.). When shrinking, the trailing

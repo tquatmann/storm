@@ -317,6 +317,17 @@ storm::umb::UmbModel::Valuation ValuationsStorage::getRawUmbData() const {
     return result;
 }
 
+std::span<char const> ValuationsStorage::getRawValuations() const {
+    return valuations;
+}
+
+std::span<uint32_t const> ValuationsStorage::getEntityToClassMapping() const {
+    if (entityClassMappings) {
+        return entityClassMappings->toClassMapping;
+    }
+    return {};
+}
+
 void ValuationsStorage::resize(uint64_t newEntityCount, uint64_t const classIndex) {
     if (newEntityCount > size()) {
         // Initialize one new entity with default values. This is required to ensure that valuation data is consistent (e.g. avoid 0/0 for rationals).

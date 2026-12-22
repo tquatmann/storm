@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -11,24 +12,31 @@
 #include "storm/utility/constants.h"
 #include "storm/utility/macros.h"
 
-namespace storm::builder::janisparse {
+namespace storm::storage::sparse::compiledexpressions {
 
 /*!
- * Value kinds of JANI expressions. Note that we follow the JANI typing rules (e.g. "/" always yields a real),
+ * Kinds of values that expressions evaluate to. We follow mathematical typing rules as in JANI and PRISM (e.g. "/" always yields a real),
  * which differ from Storm's internal expression types in some corner cases.
  */
 enum class ValueKind : uint8_t { Bool, Int, Real };
 
 /*!
- * Operations of the expression virtual machine. The VM is a simple stack machine on 8-byte slots (default mode)
- * or on rational numbers (pedantic mode).
+ * Operations of compiled expressions. Expressions are evaluated on a stack with 8-byte slots (DefaultArithmetic) or rational numbers (ExactArithmetic).
+ * "words" refers to the 64-bit words of the packed valuation (see PackedLayout).
  */
 enum class Op : uint8_t {
     PushInt,          // push imm.i
-    PushReal,         // push imm.d (default) or realPool[a] (pedantic)
-    LoadVar,          // push lower + ((state[a] >> shift) & mask)
-    LoadVarStraddle,  // same, but the variable spans state[a] and state[a+1]
-    LoadTransient,    // push transient slot a
+    PushReal,         // push imm.d (DefaultArithmetic) or realPool[a] (ExactArithmetic)
+    LoadVar,          // push imm.i + ((words[a] >> shift) & mask)
+    LoadVarStraddle,  // same, but the variable spans words[a] and words[a+1]
+    LoadUnpacked,    // push unpackedValues[a]
+    // Loads for the less common encodings. The variable has 'offset' bits and may span words[a] and words[a+1].
+    LoadVarChecked,  // unsigned integer where imm.i + bits might exceed 64-bit integers (which is an error in DefaultArithmetic)
+    LoadVarSigned,   // two's complement integer plus imm.i (with overflow check)
+    LoadVarDouble,   // 64-bit floating point number
+    LoadVarWide,     // only for ExactArithmetic: integers with more than 64 bits and rationals. a is the position of the first bit, mask is the number
+                     // of bits, shift is the PackedVariable::Encoding, and imm.i is added to the value.
+    RequirePresent,  // fails if the bit at position 'shift' of words[a] is not set. imm.i is the index of the variable's name in optionalVariableNames
     IntToReal,
     IntToRealSecond,  // converts the element below the top
     RealToIntExact,  // converts a real to int and fails if the value is not integral
@@ -47,7 +55,7 @@ enum class Op : uint8_t {
     MinI,
     MaxI,
     ModI,   // truncated remainder (C++ semantics; Storm's raw modulo)
-    EModI,  // Euclidean remainder (JANI semantics)
+    EModI,  // Euclidean remainder
     NegR,
     AddR,
     SubR,
@@ -79,7 +87,7 @@ enum class Op : uint8_t {
     AtLeastOne,  // pops a values
     AtMostOne,   // pops a values
     ExactlyOne,  // pops a values
-    // Superinstructions: compare a (non-straddling) state variable with a constant. imm.i holds (constant - lower).
+    // Superinstructions: compare a (non-straddling) unsigned integer variable with a constant. imm.i holds (constant - variable offset).
     VarEqConst,
     VarNeConst,
     VarLtConst,
@@ -115,7 +123,7 @@ enum class Op : uint8_t {
     VarGeConstJFPop,
     // Instruction; Ret
     LoadVarRet,
-    LoadTransientRet,
+    LoadUnpackedRet,
     VarEqConstRet,
     VarNeConstRet,
     VarLtConstRet,
@@ -126,10 +134,10 @@ enum class Op : uint8_t {
     NumOps  // not an instruction; number of opcodes
 };
 
-struct Instr {
+struct Instruction {
     Op op;
     uint8_t shift{0};
-    uint16_t offset{0};  // relative forward jump distance of fused compare-and-branch instructions
+    uint16_t offset{0};  // relative forward jump distance of fused compare-and-branch instructions or bit width of some loads
     uint32_t a{0};
     uint64_t mask{0};
     union {
@@ -137,7 +145,7 @@ struct Instr {
         double d;
     } imm{0};
 };
-static_assert(sizeof(Instr) == 24, "Unexpected instruction size");
+static_assert(sizeof(Instruction) == 24, "Unexpected instruction size");
 
 /*!
  * Default arithmetic: 64-bit integers (with overflow detection) and doubles. Booleans are stored as 0/1 integers.
@@ -174,9 +182,6 @@ struct DefaultArithmetic {
     }
 };
 
-/*!
- * Pedantic arithmetic: all numerical values are arbitrary precision rationals (integers are rationals with denominator one).
- */
 /// Exact conversion of a 64-bit integer to a rational number (GMP has no constructor for long long).
 inline storm::RationalNumber rationalFromInt(int64_t v) {
     if constexpr (sizeof(long) == sizeof(int64_t) && std::is_constructible_v<storm::RationalNumber, long>) {
@@ -186,6 +191,9 @@ inline storm::RationalNumber rationalFromInt(int64_t v) {
     }
 }
 
+/*!
+ * Exact (pedantic) arithmetic: all numerical values are arbitrary precision rationals (integers are rationals with denominator one).
+ */
 struct ExactArithmetic {
     using Value = storm::RationalNumber;
     using Real = storm::RationalNumber;
@@ -212,22 +220,23 @@ struct ExactArithmetic {
 [[noreturn]] void throwEvaluationError(std::string const& message);
 
 /*!
- * A compiled expression: the start of its code within a Program plus some meta information.
+ * A compiled expression: the start of its instructions within an ExpressionCode plus some meta information.
  */
-struct ExprRef {
+struct CompiledExpression {
     uint32_t start{0};
     ValueKind kind{ValueKind::Bool};
     bool isConstant{false};  // if true, the code is a single Push instruction followed by Ret
 };
 
 /*!
- * Holds the code of many compiled expressions. The program is immutable after compilation and can therefore be shared among threads.
+ * Holds the instructions of many compiled expressions. It is immutable after compilation and can therefore be shared among threads.
  */
 template<typename Arithmetic>
-class Program {
+class ExpressionCode {
    public:
-    std::vector<Instr> code;
-    std::vector<typename Arithmetic::Real> realPool;  // only used in pedantic mode
+    std::vector<Instruction> instructions;
+    std::vector<typename Arithmetic::Real> realPool;  // only used for ExactArithmetic
+    std::vector<std::string> optionalVariableNames;   // for error messages
     uint32_t maxStackDepth{1};
 };
 
@@ -236,29 +245,32 @@ class Program {
  */
 template<typename Arithmetic>
 struct EvaluationContext {
-    uint64_t const* state{nullptr};
-    typename Arithmetic::Value const* transients{nullptr};
+    /// The packed valuation. For variables that span several words, the respective words need to be available.
+    uint64_t const* words{nullptr};
+    /// Values for variables that are not part of the packed valuation (see UnpackedVariables)
+    typename Arithmetic::Value const* unpackedValues{nullptr};
 };
 
 /*!
  * Evaluates compiled expressions. Each thread needs its own evaluator (it owns the stack).
  */
 template<typename Arithmetic>
-class Evaluator {
+class CompiledExpressionEvaluator {
    public:
     using Value = typename Arithmetic::Value;
     using Real = typename Arithmetic::Real;
 
-    explicit Evaluator(Program<Arithmetic> const& program) : program(&program), stack(program.maxStackDepth + 2) {}
+    explicit CompiledExpressionEvaluator(ExpressionCode<Arithmetic> const& expressionCode)
+        : expressionCode(&expressionCode), stack(expressionCode.maxStackDepth + 2) {}
 
-    Value const& evaluate(ExprRef const& expr, EvaluationContext<Arithmetic> const& ctx) {
+    Value const& evaluate(CompiledExpression const& expr, EvaluationContext<Arithmetic> const& ctx) {
         if constexpr (!Arithmetic::IsExact) {
             if (expr.isConstant) {
                 // The code is a single PushInt/PushReal: its immediate holds the value (same bit layout as Value)
-                stack[0].i = program->code[expr.start].imm.i;
+                stack[0].i = expressionCode->instructions[expr.start].imm.i;
                 return stack[0];
             }
-            if (evaluateSingleInstruction(program->code[expr.start], ctx)) {
+            if (evaluateSingleInstruction(expressionCode->instructions[expr.start], ctx)) {
                 return stack[0];
             }
         }
@@ -266,28 +278,28 @@ class Evaluator {
         return stack[0];
     }
 
-    bool evaluateBool(ExprRef const& expr, EvaluationContext<Arithmetic> const& ctx) {
+    bool evaluateBool(CompiledExpression const& expr, EvaluationContext<Arithmetic> const& ctx) {
         return Arithmetic::toBool(evaluate(expr, ctx));
     }
-    int64_t evaluateInt(ExprRef const& expr, EvaluationContext<Arithmetic> const& ctx) {
+    int64_t evaluateInt(CompiledExpression const& expr, EvaluationContext<Arithmetic> const& ctx) {
         return Arithmetic::toInt(evaluate(expr, ctx));
     }
-    Real evaluateReal(ExprRef const& expr, EvaluationContext<Arithmetic> const& ctx) {
+    Real evaluateReal(CompiledExpression const& expr, EvaluationContext<Arithmetic> const& ctx) {
         return Arithmetic::toReal(evaluate(expr, ctx));
     }
 
    private:
     void run(uint32_t start, EvaluationContext<Arithmetic> const& ctx);
 
-    /// Handles expressions that consist of a single (fused) instruction without entering the VM loop. Returns false for other expressions.
-    bool evaluateSingleInstruction(Instr const& instr, EvaluationContext<Arithmetic> const& ctx) {
-        auto const raw = [&]() { return static_cast<int64_t>((ctx.state[instr.a] >> instr.shift) & instr.mask); };
+    /// Handles expressions that consist of a single (fused) instruction without entering the interpreter loop. Returns false for other expressions.
+    bool evaluateSingleInstruction(Instruction const& instr, EvaluationContext<Arithmetic> const& ctx) {
+        auto const raw = [&]() { return static_cast<int64_t>((ctx.words[instr.a] >> instr.shift) & instr.mask); };
         switch (instr.op) {
             case Op::LoadVarRet:
                 stack[0].i = raw() + instr.imm.i;
                 return true;
-            case Op::LoadTransientRet:
-                stack[0] = ctx.transients[instr.a];
+            case Op::LoadUnpackedRet:
+                stack[0] = ctx.unpackedValues[instr.a];
                 return true;
             case Op::VarEqConstRet:
                 stack[0].i = raw() == instr.imm.i;
@@ -312,36 +324,36 @@ class Evaluator {
         }
     }
 
-    Program<Arithmetic> const* program;
+    ExpressionCode<Arithmetic> const* expressionCode;
     std::vector<Value> stack;
 };
 
-// --- Implementation of the default VM (header-inline for performance) ---
+// --- Implementation of the default interpreter (header-inline for performance) ---
 
 #if defined(__GNUC__) || defined(__clang__)
-#define STORM_JANISPARSE_THREADED_DISPATCH 1
+#define STORM_COMPILED_EXPRESSIONS_THREADED_DISPATCH 1
 #else
-#define STORM_JANISPARSE_THREADED_DISPATCH 0
+#define STORM_COMPILED_EXPRESSIONS_THREADED_DISPATCH 0
 #endif
 
-#if STORM_JANISPARSE_THREADED_DISPATCH
-#define VM_CASE(name) L_##name:
-#define VM_JUMP goto* labels[static_cast<uint8_t>(pc->op)]
-#define VM_NEXT \
+#if STORM_COMPILED_EXPRESSIONS_THREADED_DISPATCH
+#define INSTRUCTION(name) L_##name:
+#define EXECUTE_CURRENT goto* labels[static_cast<uint8_t>(pc->op)]
+#define EXECUTE_NEXT \
     ++pc;       \
-    VM_JUMP
-#define VM_DISPATCH_BEGIN VM_JUMP;
-#define VM_DISPATCH_END
+    EXECUTE_CURRENT
+#define DISPATCH_BEGIN EXECUTE_CURRENT;
+#define DISPATCH_END
 #else
-#define VM_CASE(name) case Op::name:
-#define VM_JUMP continue
-#define VM_NEXT \
+#define INSTRUCTION(name) case Op::name:
+#define EXECUTE_CURRENT continue
+#define EXECUTE_NEXT \
     ++pc;       \
     continue
-#define VM_DISPATCH_BEGIN \
+#define DISPATCH_BEGIN \
     while (true) {        \
         switch (pc->op) {
-#define VM_DISPATCH_END \
+#define DISPATCH_END \
     default:            \
         STORM_LOG_ASSERT(false, "Invalid opcode."); \
         return;         \
@@ -380,7 +392,7 @@ inline double euclideanModulo(double a, double b) {
     return r;
 }
 /*!
- * Converts a real to an integer. In JANI, reals are not assignable to integers, so the value must be integral. As floating point computations
+ * Converts a real to an integer. Reals are not assignable to integers, so the value must be integral. As floating point computations
  * are inexact, values that are within a small relative distance of an integer are rounded (e.g. 30.000000000001 -> 30).
  */
 inline int64_t realToIntExact(double d) {
@@ -397,15 +409,37 @@ inline int64_t ceilToInt(double d) {
     return realToIntExact(std::ceil(d));
 }
 [[noreturn]] void throwOverflow(char const* op, int64_t a, int64_t b);
+[[noreturn]] void throwMissingValue(std::string const& variableName);
+[[noreturn]] void throwExceedsInt64();
+
+using Int128 = __int128;
+/// Reads the bits of the variable that is loaded by the given instruction
+inline uint64_t readBits(Instruction const& instruction, uint64_t const* words) {
+    uint64_t result = words[instruction.a] >> instruction.shift;
+    if (instruction.shift + instruction.offset > 64) {
+        result |= words[instruction.a + 1] << (64 - instruction.shift);
+    }
+    return result & instruction.mask;
+}
+inline int64_t readSignedBits(Instruction const& instruction, uint64_t const* words) {
+    uint32_t const unusedBits = 64 - instruction.offset;
+    return static_cast<int64_t>(readBits(instruction, words) << unusedBits) >> unusedBits;
+}
+inline int64_t toInt64Checked(Int128 value) {
+    if (value < std::numeric_limits<int64_t>::min() || value > std::numeric_limits<int64_t>::max()) {
+        throwExceedsInt64();
+    }
+    return static_cast<int64_t>(value);
+}
 }  // namespace detail
 
 template<>
-inline void Evaluator<DefaultArithmetic>::run(uint32_t start, EvaluationContext<DefaultArithmetic> const& ctx) {
-    Instr const* const code = program->code.data();
-    Instr const* pc = code + start;
+inline void CompiledExpressionEvaluator<DefaultArithmetic>::run(uint32_t start, EvaluationContext<DefaultArithmetic> const& ctx) {
+    Instruction const* const code = expressionCode->instructions.data();
+    Instruction const* pc = code + start;
     Value* sp = stack.data() - 1;  // points to top element
-    uint64_t const* const state = ctx.state;
-#if STORM_JANISPARSE_THREADED_DISPATCH
+    uint64_t const* const words = ctx.words;
+#if STORM_COMPILED_EXPRESSIONS_THREADED_DISPATCH
     // Threaded dispatch: every instruction handler jumps directly to the handler of the next instruction (one indirect branch per handler
     // instead of a single shared one, which is much easier to predict).
     static void* const labels[] = {
@@ -413,7 +447,12 @@ inline void Evaluator<DefaultArithmetic>::run(uint32_t start, EvaluationContext<
         &&L_PushReal,
         &&L_LoadVar,
         &&L_LoadVarStraddle,
-        &&L_LoadTransient,
+        &&L_LoadUnpacked,
+        &&L_LoadVarChecked,
+        &&L_LoadVarSigned,
+        &&L_LoadVarDouble,
+        &&L_LoadVarWide,
+        &&L_RequirePresent,
         &&L_IntToReal,
         &&L_IntToRealSecond,
         &&L_RealToIntExact,
@@ -495,7 +534,7 @@ inline void Evaluator<DefaultArithmetic>::run(uint32_t start, EvaluationContext<
         &&L_VarGtConstJFPop,
         &&L_VarGeConstJFPop,
         &&L_LoadVarRet,
-        &&L_LoadTransientRet,
+        &&L_LoadUnpackedRet,
         &&L_VarEqConstRet,
         &&L_VarNeConstRet,
         &&L_VarLtConstRet,
@@ -505,416 +544,427 @@ inline void Evaluator<DefaultArithmetic>::run(uint32_t start, EvaluationContext<
         &&L_Ret};
     static_assert(sizeof(labels) / sizeof(labels[0]) == static_cast<size_t>(Op::NumOps), "Label table does not match the opcodes.");
 #endif
-    VM_DISPATCH_BEGIN
-            VM_CASE(PushInt)
+    DISPATCH_BEGIN
+            INSTRUCTION(PushInt)
                 (++sp)->i = pc->imm.i;
-                VM_NEXT;
-            VM_CASE(PushReal)
+                EXECUTE_NEXT;
+            INSTRUCTION(PushReal)
                 (++sp)->d = pc->imm.d;
-                VM_NEXT;
-            VM_CASE(LoadVar)
-                (++sp)->i = static_cast<int64_t>(((state[pc->a] >> pc->shift) & pc->mask) + static_cast<uint64_t>(pc->imm.i));
-                VM_NEXT;
-            VM_CASE(LoadVarStraddle) {
-                uint64_t raw = (state[pc->a] >> pc->shift) | (state[pc->a + 1] << (64 - pc->shift));
+                EXECUTE_NEXT;
+            INSTRUCTION(LoadVar)
+                (++sp)->i = static_cast<int64_t>(((words[pc->a] >> pc->shift) & pc->mask) + static_cast<uint64_t>(pc->imm.i));
+                EXECUTE_NEXT;
+            INSTRUCTION(LoadVarStraddle) {
+                uint64_t raw = (words[pc->a] >> pc->shift) | (words[pc->a + 1] << (64 - pc->shift));
                 (++sp)->i = static_cast<int64_t>((raw & pc->mask) + static_cast<uint64_t>(pc->imm.i));
-                VM_NEXT;
+                EXECUTE_NEXT;
             }
-            VM_CASE(LoadTransient)
-                *(++sp) = ctx.transients[pc->a];
-                VM_NEXT;
-            VM_CASE(IntToReal)
+            INSTRUCTION(LoadUnpacked)
+                *(++sp) = ctx.unpackedValues[pc->a];
+                EXECUTE_NEXT;
+            INSTRUCTION(LoadVarChecked)
+                (++sp)->i = detail::toInt64Checked(static_cast<detail::Int128>(detail::readBits(*pc, words)) + pc->imm.i);
+                EXECUTE_NEXT;
+            INSTRUCTION(LoadVarSigned)
+                (++sp)->i = detail::toInt64Checked(static_cast<detail::Int128>(detail::readSignedBits(*pc, words)) + pc->imm.i);
+                EXECUTE_NEXT;
+            INSTRUCTION(LoadVarDouble)
+                (++sp)->d = std::bit_cast<double>(detail::readBits(*pc, words));
+                EXECUTE_NEXT;
+            INSTRUCTION(LoadVarWide)
+                throwEvaluationError("Integers with more than 64 bits and rational numbers require exact arithmetic.");
+            INSTRUCTION(RequirePresent)
+                if (((words[pc->a] >> pc->shift) & 1) == 0) {
+                    detail::throwMissingValue(expressionCode->optionalVariableNames[pc->imm.i]);
+                }
+                EXECUTE_NEXT;
+            INSTRUCTION(IntToReal)
                 sp->d = static_cast<double>(sp->i);
-                VM_NEXT;
-            VM_CASE(IntToRealSecond)
+                EXECUTE_NEXT;
+            INSTRUCTION(IntToRealSecond)
                 sp[-1].d = static_cast<double>(sp[-1].i);
-                VM_NEXT;
-            VM_CASE(Nop)
-                VM_NEXT;
-            VM_CASE(RealToIntExact)
+                EXECUTE_NEXT;
+            INSTRUCTION(Nop)
+                EXECUTE_NEXT;
+            INSTRUCTION(RealToIntExact)
                 sp->i = detail::realToIntExact(sp->d);
-                VM_NEXT;
-            VM_CASE(Pop)
+                EXECUTE_NEXT;
+            INSTRUCTION(Pop)
                 --sp;
-                VM_NEXT;
-            VM_CASE(Jump)
+                EXECUTE_NEXT;
+            INSTRUCTION(Jump)
                 pc = code + pc->a;
-                VM_JUMP;
-            VM_CASE(JumpIfFalsePop)
+                EXECUTE_CURRENT;
+            INSTRUCTION(JumpIfFalsePop)
                 if ((sp--)->i == 0) {
                     pc = code + pc->a;
-                    VM_JUMP;
+                    EXECUTE_CURRENT;
                 }
-                VM_NEXT;
-            VM_CASE(JumpIfFalseKeep)
+                EXECUTE_NEXT;
+            INSTRUCTION(JumpIfFalseKeep)
                 if (sp->i == 0) {
                     pc = code + pc->a;
-                    VM_JUMP;
+                    EXECUTE_CURRENT;
                 }
                 --sp;
-                VM_NEXT;
-            VM_CASE(JumpIfTrueKeep)
+                EXECUTE_NEXT;
+            INSTRUCTION(JumpIfTrueKeep)
                 if (sp->i != 0) {
                     pc = code + pc->a;
-                    VM_JUMP;
+                    EXECUTE_CURRENT;
                 }
                 --sp;
-                VM_NEXT;
-            VM_CASE(Not)
+                EXECUTE_NEXT;
+            INSTRUCTION(Not)
                 sp->i = sp->i == 0 ? 1 : 0;
-                VM_NEXT;
-            VM_CASE(Xor)
+                EXECUTE_NEXT;
+            INSTRUCTION(Xor)
                 --sp;
                 sp->i = (sp->i != 0) != (sp[1].i != 0) ? 1 : 0;
-                VM_NEXT;
-            VM_CASE(NegI)
+                EXECUTE_NEXT;
+            INSTRUCTION(NegI)
                 if (sp->i == std::numeric_limits<int64_t>::min()) {
                     detail::throwOverflow("-", 0, sp->i);
                 }
                 sp->i = -sp->i;
-                VM_NEXT;
-            VM_CASE(AddI)
+                EXECUTE_NEXT;
+            INSTRUCTION(AddI)
                 --sp;
                 if (int64_t r; __builtin_add_overflow(sp->i, sp[1].i, &r)) {
                     detail::throwOverflow("+", sp->i, sp[1].i);
                 } else {
                     sp->i = r;
                 }
-                VM_NEXT;
-            VM_CASE(SubI)
+                EXECUTE_NEXT;
+            INSTRUCTION(SubI)
                 --sp;
                 if (int64_t r; __builtin_sub_overflow(sp->i, sp[1].i, &r)) {
                     detail::throwOverflow("-", sp->i, sp[1].i);
                 } else {
                     sp->i = r;
                 }
-                VM_NEXT;
-            VM_CASE(MulI)
+                EXECUTE_NEXT;
+            INSTRUCTION(MulI)
                 --sp;
                 if (int64_t r; __builtin_mul_overflow(sp->i, sp[1].i, &r)) {
                     detail::throwOverflow("*", sp->i, sp[1].i);
                 } else {
                     sp->i = r;
                 }
-                VM_NEXT;
-            VM_CASE(MinI)
+                EXECUTE_NEXT;
+            INSTRUCTION(MinI)
                 --sp;
                 sp->i = std::min(sp->i, sp[1].i);
-                VM_NEXT;
-            VM_CASE(MaxI)
+                EXECUTE_NEXT;
+            INSTRUCTION(MaxI)
                 --sp;
                 sp->i = std::max(sp->i, sp[1].i);
-                VM_NEXT;
-            VM_CASE(ModI)
+                EXECUTE_NEXT;
+            INSTRUCTION(ModI)
                 --sp;
                 sp->i = detail::truncatedModulo(sp->i, sp[1].i);
-                VM_NEXT;
-            VM_CASE(EModI)
+                EXECUTE_NEXT;
+            INSTRUCTION(EModI)
                 --sp;
                 sp->i = detail::euclideanModulo(sp->i, sp[1].i);
-                VM_NEXT;
-            VM_CASE(NegR)
+                EXECUTE_NEXT;
+            INSTRUCTION(NegR)
                 sp->d = -sp->d;
-                VM_NEXT;
-            VM_CASE(AddR)
+                EXECUTE_NEXT;
+            INSTRUCTION(AddR)
                 --sp;
                 sp->d += sp[1].d;
-                VM_NEXT;
-            VM_CASE(SubR)
+                EXECUTE_NEXT;
+            INSTRUCTION(SubR)
                 --sp;
                 sp->d -= sp[1].d;
-                VM_NEXT;
-            VM_CASE(MulR)
+                EXECUTE_NEXT;
+            INSTRUCTION(MulR)
                 --sp;
                 sp->d *= sp[1].d;
-                VM_NEXT;
-            VM_CASE(DivR)
+                EXECUTE_NEXT;
+            INSTRUCTION(DivR)
                 --sp;
-                if (sp[1].d == 0.0) {
-                    throwEvaluationError("Division by zero.");
-                }
+                // Division by zero yields infinity or NaN (as in PRISM). Users of the result check for finiteness where necessary.
                 sp->d /= sp[1].d;
-                VM_NEXT;
-            VM_CASE(MinR)
+                EXECUTE_NEXT;
+            INSTRUCTION(MinR)
                 --sp;
                 sp->d = std::min(sp->d, sp[1].d);
-                VM_NEXT;
-            VM_CASE(MaxR)
+                EXECUTE_NEXT;
+            INSTRUCTION(MaxR)
                 --sp;
                 sp->d = std::max(sp->d, sp[1].d);
-                VM_NEXT;
-            VM_CASE(PowR)
+                EXECUTE_NEXT;
+            INSTRUCTION(PowR)
                 --sp;
                 sp->d = std::pow(sp->d, sp[1].d);
-                VM_NEXT;
-            VM_CASE(SquareR)
+                EXECUTE_NEXT;
+            INSTRUCTION(SquareR)
                 --sp;
                 sp->d = sp->d * sp->d;
-                VM_NEXT;
-            VM_CASE(LogR) {
+                EXECUTE_NEXT;
+            INSTRUCTION(LogR) {
                 --sp;
                 double const b = sp[1].d;
                 sp->d = (b == 2.0) ? std::log2(sp->d) : ((b == 10.0) ? std::log10(sp->d) : std::log2(sp->d) / std::log2(b));
-                VM_NEXT;
+                EXECUTE_NEXT;
             }
-            VM_CASE(ModR)
+            INSTRUCTION(ModR)
                 --sp;
                 sp->d = std::fmod(sp->d, sp[1].d);
-                VM_NEXT;
-            VM_CASE(EModR)
+                EXECUTE_NEXT;
+            INSTRUCTION(EModR)
                 --sp;
                 sp->d = detail::euclideanModulo(sp->d, sp[1].d);
-                VM_NEXT;
-            VM_CASE(Floor)
+                EXECUTE_NEXT;
+            INSTRUCTION(Floor)
                 sp->i = detail::floorToInt(sp->d);
-                VM_NEXT;
-            VM_CASE(Ceil)
+                EXECUTE_NEXT;
+            INSTRUCTION(Ceil)
                 sp->i = detail::ceilToInt(sp->d);
-                VM_NEXT;
-            VM_CASE(Sin)
+                EXECUTE_NEXT;
+            INSTRUCTION(Sin)
                 sp->d = std::sin(sp->d);
-                VM_NEXT;
-            VM_CASE(Cos)
+                EXECUTE_NEXT;
+            INSTRUCTION(Cos)
                 sp->d = std::cos(sp->d);
-                VM_NEXT;
-            VM_CASE(EqI)
+                EXECUTE_NEXT;
+            INSTRUCTION(EqI)
                 --sp;
                 sp->i = sp->i == sp[1].i;
-                VM_NEXT;
-            VM_CASE(NeI)
+                EXECUTE_NEXT;
+            INSTRUCTION(NeI)
                 --sp;
                 sp->i = sp->i != sp[1].i;
-                VM_NEXT;
-            VM_CASE(LtI)
+                EXECUTE_NEXT;
+            INSTRUCTION(LtI)
                 --sp;
                 sp->i = sp->i < sp[1].i;
-                VM_NEXT;
-            VM_CASE(LeI)
+                EXECUTE_NEXT;
+            INSTRUCTION(LeI)
                 --sp;
                 sp->i = sp->i <= sp[1].i;
-                VM_NEXT;
-            VM_CASE(GtI)
+                EXECUTE_NEXT;
+            INSTRUCTION(GtI)
                 --sp;
                 sp->i = sp->i > sp[1].i;
-                VM_NEXT;
-            VM_CASE(GeI)
+                EXECUTE_NEXT;
+            INSTRUCTION(GeI)
                 --sp;
                 sp->i = sp->i >= sp[1].i;
-                VM_NEXT;
-            VM_CASE(EqR)
+                EXECUTE_NEXT;
+            INSTRUCTION(EqR)
                 --sp;
                 sp->i = sp->d == sp[1].d;
-                VM_NEXT;
-            VM_CASE(NeR)
+                EXECUTE_NEXT;
+            INSTRUCTION(NeR)
                 --sp;
                 sp->i = sp->d != sp[1].d;
-                VM_NEXT;
-            VM_CASE(LtR)
+                EXECUTE_NEXT;
+            INSTRUCTION(LtR)
                 --sp;
                 sp->i = sp->d < sp[1].d;
-                VM_NEXT;
-            VM_CASE(LeR)
+                EXECUTE_NEXT;
+            INSTRUCTION(LeR)
                 --sp;
                 sp->i = sp->d <= sp[1].d;
-                VM_NEXT;
-            VM_CASE(GtR)
+                EXECUTE_NEXT;
+            INSTRUCTION(GtR)
                 --sp;
                 sp->i = sp->d > sp[1].d;
-                VM_NEXT;
-            VM_CASE(GeR)
+                EXECUTE_NEXT;
+            INSTRUCTION(GeR)
                 --sp;
                 sp->i = sp->d >= sp[1].d;
-                VM_NEXT;
-            VM_CASE(AtLeastOne)
-            VM_CASE(AtMostOne)
-            VM_CASE(ExactlyOne) {
+                EXECUTE_NEXT;
+            INSTRUCTION(AtLeastOne)
+            INSTRUCTION(AtMostOne)
+            INSTRUCTION(ExactlyOne) {
                 uint64_t count = 0;
                 for (uint32_t k = 0; k < pc->a; ++k) {
                     count += (sp[-static_cast<int64_t>(k)].i != 0);
                 }
                 sp -= pc->a - 1;
                 sp->i = (pc->op == Op::AtLeastOne) ? (count >= 1) : ((pc->op == Op::AtMostOne) ? (count <= 1) : (count == 1));
-                VM_NEXT;
+                EXECUTE_NEXT;
             }
-            VM_CASE(VarEqConst)
-                (++sp)->i = static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) == pc->imm.i;
-                VM_NEXT;
-            VM_CASE(VarNeConst)
-                (++sp)->i = static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) != pc->imm.i;
-                VM_NEXT;
-            VM_CASE(VarLtConst)
-                (++sp)->i = static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) < pc->imm.i;
-                VM_NEXT;
-            VM_CASE(VarLeConst)
-                (++sp)->i = static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i;
-                VM_NEXT;
-            VM_CASE(VarGtConst)
-                (++sp)->i = static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) > pc->imm.i;
-                VM_NEXT;
-            VM_CASE(VarGeConst)
-                (++sp)->i = static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i;
-                VM_NEXT;
-            VM_CASE(LoadVarReal)
-                (++sp)->d = static_cast<double>(static_cast<int64_t>(((state[pc->a] >> pc->shift) & pc->mask) + static_cast<uint64_t>(pc->imm.i)));
-                VM_NEXT;
-            VM_CASE(Square)
+            INSTRUCTION(VarEqConst)
+                (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) == pc->imm.i;
+                EXECUTE_NEXT;
+            INSTRUCTION(VarNeConst)
+                (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) != pc->imm.i;
+                EXECUTE_NEXT;
+            INSTRUCTION(VarLtConst)
+                (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) < pc->imm.i;
+                EXECUTE_NEXT;
+            INSTRUCTION(VarLeConst)
+                (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i;
+                EXECUTE_NEXT;
+            INSTRUCTION(VarGtConst)
+                (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) > pc->imm.i;
+                EXECUTE_NEXT;
+            INSTRUCTION(VarGeConst)
+                (++sp)->i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i;
+                EXECUTE_NEXT;
+            INSTRUCTION(LoadVarReal)
+                (++sp)->d = static_cast<double>(static_cast<int64_t>(((words[pc->a] >> pc->shift) & pc->mask) + static_cast<uint64_t>(pc->imm.i)));
+                EXECUTE_NEXT;
+            INSTRUCTION(Square)
                 sp->d = sp->d * sp->d;
-                VM_NEXT;
-            VM_CASE(AddIImm)
+                EXECUTE_NEXT;
+            INSTRUCTION(AddIImm)
                 if (int64_t r; __builtin_add_overflow(sp->i, pc->imm.i, &r)) {
                     detail::throwOverflow("+", sp->i, pc->imm.i);
                 } else {
                     sp->i = r;
                 }
-                VM_NEXT;
-            VM_CASE(SubIImm)
+                EXECUTE_NEXT;
+            INSTRUCTION(SubIImm)
                 if (int64_t r; __builtin_sub_overflow(sp->i, pc->imm.i, &r)) {
                     detail::throwOverflow("-", sp->i, pc->imm.i);
                 } else {
                     sp->i = r;
                 }
-                VM_NEXT;
-            VM_CASE(MulIImm)
+                EXECUTE_NEXT;
+            INSTRUCTION(MulIImm)
                 if (int64_t r; __builtin_mul_overflow(sp->i, pc->imm.i, &r)) {
                     detail::throwOverflow("*", sp->i, pc->imm.i);
                 } else {
                     sp->i = r;
                 }
-                VM_NEXT;
-            VM_CASE(RSubIImm)
+                EXECUTE_NEXT;
+            INSTRUCTION(RSubIImm)
                 if (int64_t r; __builtin_sub_overflow(pc->imm.i, sp->i, &r)) {
                     detail::throwOverflow("-", pc->imm.i, sp->i);
                 } else {
                     sp->i = r;
                 }
-                VM_NEXT;
-            VM_CASE(AddRImm)
+                EXECUTE_NEXT;
+            INSTRUCTION(AddRImm)
                 sp->d = sp->d + pc->imm.d;
-                VM_NEXT;
-            VM_CASE(SubRImm)
+                EXECUTE_NEXT;
+            INSTRUCTION(SubRImm)
                 sp->d = sp->d - pc->imm.d;
-                VM_NEXT;
-            VM_CASE(MulRImm)
+                EXECUTE_NEXT;
+            INSTRUCTION(MulRImm)
                 sp->d = sp->d * pc->imm.d;
-                VM_NEXT;
-            VM_CASE(DivRImm)
+                EXECUTE_NEXT;
+            INSTRUCTION(DivRImm)
                 sp->d = sp->d / pc->imm.d;
-                VM_NEXT;
-            VM_CASE(RSubRImm)
+                EXECUTE_NEXT;
+            INSTRUCTION(RSubRImm)
                 sp->d = pc->imm.d - sp->d;
-                VM_NEXT;
-            VM_CASE(RDivRImm)
-                if (sp->d == 0.0) {
-                    throwEvaluationError("Division by zero.");
-                }
+                EXECUTE_NEXT;
+            INSTRUCTION(RDivRImm)
                 sp->d = pc->imm.d / sp->d;
-                VM_NEXT;
-            VM_CASE(VarEqConstJF)
-                if (static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) == pc->imm.i) {
-                    VM_NEXT;
+                EXECUTE_NEXT;
+            INSTRUCTION(VarEqConstJF)
+                if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) == pc->imm.i) {
+                    EXECUTE_NEXT;
                 }
                 (++sp)->i = 0;
                 pc += pc->offset;
-                VM_JUMP;
-            VM_CASE(VarNeConstJF)
-                if (static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) != pc->imm.i) {
-                    VM_NEXT;
+                EXECUTE_CURRENT;
+            INSTRUCTION(VarNeConstJF)
+                if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) != pc->imm.i) {
+                    EXECUTE_NEXT;
                 }
                 (++sp)->i = 0;
                 pc += pc->offset;
-                VM_JUMP;
-            VM_CASE(VarLtConstJF)
-                if (static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) < pc->imm.i) {
-                    VM_NEXT;
+                EXECUTE_CURRENT;
+            INSTRUCTION(VarLtConstJF)
+                if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) < pc->imm.i) {
+                    EXECUTE_NEXT;
                 }
                 (++sp)->i = 0;
                 pc += pc->offset;
-                VM_JUMP;
-            VM_CASE(VarLeConstJF)
-                if (static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i) {
-                    VM_NEXT;
+                EXECUTE_CURRENT;
+            INSTRUCTION(VarLeConstJF)
+                if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i) {
+                    EXECUTE_NEXT;
                 }
                 (++sp)->i = 0;
                 pc += pc->offset;
-                VM_JUMP;
-            VM_CASE(VarGtConstJF)
-                if (static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) > pc->imm.i) {
-                    VM_NEXT;
+                EXECUTE_CURRENT;
+            INSTRUCTION(VarGtConstJF)
+                if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) > pc->imm.i) {
+                    EXECUTE_NEXT;
                 }
                 (++sp)->i = 0;
                 pc += pc->offset;
-                VM_JUMP;
-            VM_CASE(VarGeConstJF)
-                if (static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i) {
-                    VM_NEXT;
+                EXECUTE_CURRENT;
+            INSTRUCTION(VarGeConstJF)
+                if (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i) {
+                    EXECUTE_NEXT;
                 }
                 (++sp)->i = 0;
                 pc += pc->offset;
-                VM_JUMP;
-            VM_CASE(VarEqConstJFPop)
-                pc += (static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) == pc->imm.i) ? 1 : pc->offset;
-                VM_JUMP;
-            VM_CASE(VarNeConstJFPop)
-                pc += (static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) != pc->imm.i) ? 1 : pc->offset;
-                VM_JUMP;
-            VM_CASE(VarLtConstJFPop)
-                pc += (static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) < pc->imm.i) ? 1 : pc->offset;
-                VM_JUMP;
-            VM_CASE(VarLeConstJFPop)
-                pc += (static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i) ? 1 : pc->offset;
-                VM_JUMP;
-            VM_CASE(VarGtConstJFPop)
-                pc += (static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) > pc->imm.i) ? 1 : pc->offset;
-                VM_JUMP;
-            VM_CASE(VarGeConstJFPop)
-                pc += (static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i) ? 1 : pc->offset;
-                VM_JUMP;
-            VM_CASE(LoadVarRet)
+                EXECUTE_CURRENT;
+            INSTRUCTION(VarEqConstJFPop)
+                pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) == pc->imm.i) ? 1 : pc->offset;
+                EXECUTE_CURRENT;
+            INSTRUCTION(VarNeConstJFPop)
+                pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) != pc->imm.i) ? 1 : pc->offset;
+                EXECUTE_CURRENT;
+            INSTRUCTION(VarLtConstJFPop)
+                pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) < pc->imm.i) ? 1 : pc->offset;
+                EXECUTE_CURRENT;
+            INSTRUCTION(VarLeConstJFPop)
+                pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i) ? 1 : pc->offset;
+                EXECUTE_CURRENT;
+            INSTRUCTION(VarGtConstJFPop)
+                pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) > pc->imm.i) ? 1 : pc->offset;
+                EXECUTE_CURRENT;
+            INSTRUCTION(VarGeConstJFPop)
+                pc += (static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i) ? 1 : pc->offset;
+                EXECUTE_CURRENT;
+            INSTRUCTION(LoadVarRet)
                 STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0].i = static_cast<int64_t>(((state[pc->a] >> pc->shift) & pc->mask) + static_cast<uint64_t>(pc->imm.i));
+                stack[0].i = static_cast<int64_t>(((words[pc->a] >> pc->shift) & pc->mask) + static_cast<uint64_t>(pc->imm.i));
                 return;
-            VM_CASE(LoadTransientRet)
+            INSTRUCTION(LoadUnpackedRet)
                 STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0] = ctx.transients[pc->a];
+                stack[0] = ctx.unpackedValues[pc->a];
                 return;
-            VM_CASE(VarEqConstRet)
+            INSTRUCTION(VarEqConstRet)
                 STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0].i = static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) == pc->imm.i;
+                stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) == pc->imm.i;
                 return;
-            VM_CASE(VarNeConstRet)
+            INSTRUCTION(VarNeConstRet)
                 STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0].i = static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) != pc->imm.i;
+                stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) != pc->imm.i;
                 return;
-            VM_CASE(VarLtConstRet)
+            INSTRUCTION(VarLtConstRet)
                 STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0].i = static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) < pc->imm.i;
+                stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) < pc->imm.i;
                 return;
-            VM_CASE(VarLeConstRet)
+            INSTRUCTION(VarLeConstRet)
                 STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0].i = static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i;
+                stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) <= pc->imm.i;
                 return;
-            VM_CASE(VarGtConstRet)
+            INSTRUCTION(VarGtConstRet)
                 STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0].i = static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) > pc->imm.i;
+                stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) > pc->imm.i;
                 return;
-            VM_CASE(VarGeConstRet)
+            INSTRUCTION(VarGeConstRet)
                 STORM_LOG_ASSERT(sp + 1 == stack.data(), "Unexpected stack state after evaluation.");
-                stack[0].i = static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i;
+                stack[0].i = static_cast<int64_t>((words[pc->a] >> pc->shift) & pc->mask) >= pc->imm.i;
                 return;
-            VM_CASE(Ret)
+            INSTRUCTION(Ret)
                 STORM_LOG_ASSERT(sp == stack.data(), "Unexpected stack state after evaluation.");
                 return;
-    VM_DISPATCH_END
+    DISPATCH_END
 }
 
-#undef VM_CASE
-#undef VM_JUMP
-#undef VM_NEXT
-#undef VM_DISPATCH_BEGIN
-#undef VM_DISPATCH_END
+#undef INSTRUCTION
+#undef EXECUTE_CURRENT
+#undef EXECUTE_NEXT
+#undef DISPATCH_BEGIN
+#undef DISPATCH_END
 
-// The exact VM is implemented in the cpp file (performance is less critical there).
+// The exact interpreter is implemented in the cpp file (performance is less critical there).
 template<>
-void Evaluator<ExactArithmetic>::run(uint32_t start, EvaluationContext<ExactArithmetic> const& ctx);
+void CompiledExpressionEvaluator<ExactArithmetic>::run(uint32_t start, EvaluationContext<ExactArithmetic> const& ctx);
 
-}  // namespace storm::builder::janisparse
+}  // namespace storm::storage::sparse::compiledexpressions

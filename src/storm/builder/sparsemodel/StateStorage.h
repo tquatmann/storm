@@ -14,7 +14,7 @@
 #include "storm/exceptions/OutOfRangeException.h"
 #include "storm/utility/macros.h"
 
-namespace storm::builder::janisparse {
+namespace storm::builder::sparsemodel {
 
 /*!
  * Number of 64-bit words of a packed state. If Words == 0, the number of words is only known at runtime.
@@ -185,7 +185,7 @@ constexpr uint64_t MaxNumberOfStates = slot::BusyId;
 
 [[noreturn]] inline void throwTooManyStates(uint64_t limit) {
     throw storm::exceptions::OutOfRangeException()
-        << "The state space has more than " << limit << " states, which is the maximal number of states supported by the JANI sparse model builder"
+        << "The state space has more than " << limit << " states, which is the maximal number of states supported by the sparse model builder"
         << (limit == MaxNumberOfStates ? " (state indices are 32 bit)." : " (as configured).");
 }
 
@@ -665,4 +665,4 @@ class LockFreeStateStorage {
     std::unique_ptr<typename ShardedStateStorage<Words>::ReadyFlags> ready;
 };
 
-}  // namespace storm::builder::janisparse
+}  // namespace storm::builder::sparsemodel

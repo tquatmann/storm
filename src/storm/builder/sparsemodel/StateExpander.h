@@ -1,18 +1,20 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
-#include "storm/builder/janisparse/CompiledModel.h"
-#include "storm/builder/janisparse/StateStorage.h"
+#include "storm/builder/sparsemodel/CompiledModel.h"
+#include "storm/builder/sparsemodel/StateStorage.h"
 #include "storm/storage/SparseMatrix.h"
 #include "storm/exceptions/NotSupportedException.h"
+#include "storm/exceptions/OutOfRangeException.h"
 #include "storm/exceptions/WrongFormatException.h"
 #include "storm/utility/constants.h"
 #include "storm/utility/macros.h"
 
-namespace storm::builder::janisparse {
+namespace storm::builder::sparsemodel {
 
 namespace stateflags {
 constexpr uint8_t Deadlock = 1;
@@ -37,6 +39,7 @@ struct MatrixSegment {
     std::vector<uint64_t> rowGroupIndices;  // first row of each state
     std::vector<uint8_t> stateFlags;
     std::vector<std::vector<Real>> stateRewards;  // per state reward model
+    std::vector<storm::storage::PlayerIndex> statePlayers;  // only for games
     std::vector<uint8_t> stateLabels;             // labelBytes per state (bit l%8 of byte l/8 is set iff label l holds)
     uint64_t labelBytes{0};
 
@@ -71,6 +74,7 @@ struct MatrixSegment {
     void clear() {
         rowGroupIndices.clear();
         stateFlags.clear();
+        statePlayers.clear();
         for (auto& v : stateRewards) {
             v.clear();
         }
@@ -100,6 +104,9 @@ struct MatrixSegment {
         };
         grow(rowGroupIndices, extraStates);
         grow(stateFlags, extraStates);
+        if (!statePlayers.empty()) {
+            grow(statePlayers, extraStates);
+        }
         grow(stateLabels, extraStates * labelBytes);
         for (auto& v : stateRewards) {
             grow(v, extraStates);
@@ -131,6 +138,7 @@ struct MatrixSegment {
         auto appendAll = [](auto& target, auto const& source) { target.insert(target.end(), source.begin(), source.end()); };
         appendShifted(rowGroupIndices, other.rowGroupIndices, rowIndications.size());
         appendAll(stateFlags, other.stateFlags);
+        appendAll(statePlayers, other.statePlayers);
         for (uint64_t r = 0; r < stateRewards.size(); ++r) {
             appendAll(stateRewards[r], other.stateRewards[r]);
         }
@@ -148,7 +156,7 @@ struct MatrixSegment {
 
     uint64_t memoryInBytes() const {
         auto bytes = [](auto const& v) { return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type); };
-        uint64_t result = bytes(rowGroupIndices) + bytes(stateFlags) + bytes(stateLabels) + bytes(rowIndications) + bytes(choiceLabelBegin) +
+        uint64_t result = bytes(rowGroupIndices) + bytes(stateFlags) + bytes(statePlayers) + bytes(stateLabels) + bytes(rowIndications) + bytes(choiceLabelBegin) +
                           bytes(choiceLabelPool) + bytes(choiceOriginBegin) + bytes(choiceOriginPool) + bytes(entries);
         for (auto const& v : stateRewards) {
             result += bytes(v);
@@ -206,7 +214,7 @@ class StateExpander {
     StateExpander(CompiledModel<Arithmetic> const& model)
         : model(model),
           layout(model.getLayout()),
-          evaluator(model.program),
+          evaluator(model.expressionCode),
           size(layout.getNumberOfWords()),
           stateTransients(model.transientDefaults),
           postTransients(model.transientDefaults),
@@ -219,10 +227,10 @@ class StateExpander {
           edgeEnabled(model.edges.size(), 0),
           writeStamp(layout.getVariables().size(), 0) {
         for (uint64_t r = 0; r < model.rewardModels.size(); ++r) {
-            if (model.rewardModels[r].hasStateRewards) {
+            if (model.rewardModels[r].hasStateRewards()) {
                 stateRewardModels.push_back(r);
             }
-            if (model.rewardModels[r].hasActionRewards) {
+            if (model.rewardModels[r].hasActionRewards()) {
                 actionRewardModels.push_back(r);
             }
         }
@@ -269,8 +277,10 @@ class StateExpander {
     void explore(uint32_t id, uint64_t const* state, MatrixSegment<Real>& segment, IdOf&& idOf, bool expand = true) {
         currentState = state;
         uint8_t flags = 0;
-        for (uint64_t i = 0; i < model.automata.size(); ++i) {
-            locations[i] = static_cast<uint32_t>(layout.getVariable(model.automata[i].locationVariable).read(state));
+        if (model.hasLocations) {
+            for (uint64_t i = 0; i < model.automata.size(); ++i) {
+                locations[i] = static_cast<uint32_t>(layout.getVariable(model.automata[i].locationVariable).read(state));
+            }
         }
 
         // Transient variable values in this state
@@ -281,15 +291,18 @@ class StateExpander {
                 auto const& ca = model.automata[i];
                 for (uint32_t a = ca.locationTransientOffsets[locations[i]]; a < ca.locationTransientOffsets[locations[i] + 1]; ++a) {
                     auto const& assignment = model.assignments[a];
-                    stateTransients[assignment.index] = evaluator.evaluate(assignment.value, stateCtx);
+                    uint32_t const slot =
+                        assignment.target == CompiledAssignment::Target::ArrayElement ? resolveArrayElement(assignment, stateCtx) : assignment.index;
+                    stateTransients[slot] = evaluator.evaluate(assignment.value, stateCtx);
                 }
             }
-            stateCtx.transients = stateTransients.data();
+            stateCtx.unpackedValues = stateTransients.data();
         }
 
         segment.rowGroupIndices.push_back(segment.rowIndications.size());
         for (uint64_t k = 0; k < stateRewardModels.size(); ++k) {
-            segment.stateRewards[k].push_back(evaluator.evaluateReal(model.rewardModels[stateRewardModels[k]].expression, stateCtx));
+            segment.stateRewards[k].push_back(evaluator.evaluateReal(*model.rewardModels[stateRewardModels[k]].stateReward, stateCtx));
+            checkFinite(segment.stateRewards[k].back(), "state reward");
         }
         if (labelBytes > 0) {
             uint64_t const offset = segment.stateLabels.size();
@@ -301,14 +314,19 @@ class StateExpander {
             }
         }
 
-        bool isTerminal = outOfBoundsVariable.has_value() && layout.getVariable(*outOfBoundsVariable).read(state) != 0;
+        bool const isOutOfBounds = outOfBoundsVariable.has_value() && layout.getVariable(*outOfBoundsVariable).read(state) != 0;
+        bool isTerminal = isOutOfBounds;
         for (auto const& [expr, value] : model.terminalStates) {
             if (isTerminal) {
                 break;
             }
             isTerminal = evaluator.evaluateBool(expr, stateCtx) == value;
         }
-        if (!isTerminal && expand) {
+        // In partially observable models, states with the same observation must have the same choices. Terminal states thus keep their choices, but
+        // all of them are self-loops.
+        onlySelfLoops = isTerminal && !isOutOfBounds && model.kind == ModelKind::Pomdp;
+        if ((!isTerminal || onlySelfLoops) && expand) {
+            currentStateId = id;
             // Compute the choices
             resetChoices();
             if (model.applyMaximalProgress) {
@@ -338,6 +356,9 @@ class StateExpander {
             flags |= stateflags::Markovian;  // to avoid Zeno behavior
         }
         segment.stateFlags.push_back(flags);
+        if (model.kind == ModelKind::Smg) {
+            segment.statePlayers.push_back(storm::storage::INVALID_PLAYER_INDEX);
+        }
         emitSelfLoop(segment, id);
     }
 
@@ -355,6 +376,7 @@ class StateExpander {
         uint32_t entriesBegin, entriesEnd;
         uint32_t originsBegin, originsEnd;
         uint32_t rewardsBegin;
+        storm::storage::PlayerIndex player;
     };
 
     void resetChoices() {
@@ -392,7 +414,7 @@ class StateExpander {
                 auto const& edge = model.edges[*it];
                 if (passesFilter(edge, filter) && isEnabled(*it)) {
                     combination.assign(1, *it);
-                    expandCombination(edge.actionIndex, false, idOf);
+                    expandCombination(edge.actionIndex, edge.player, false, idOf);
                 }
             }
         }
@@ -437,7 +459,7 @@ class StateExpander {
                 for (uint64_t j = 0; j < k; ++j) {
                     combination[j] = enabledEdges[enabledOffsets[j] + comboCounters[j]];
                 }
-                expandCombination(*sv.outputAction, sv.mayHaveWriteConflicts, idOf);
+                expandCombination(sv.outputAction, sv.player, sv.mayHaveWriteConflicts, idOf);
                 uint64_t j = 0;
                 for (; j < k; ++j) {
                     if (++comboCounters[j] < enabledOffsets[j + 1] - enabledOffsets[j]) {
@@ -454,11 +476,12 @@ class StateExpander {
 
     /// Expands the combination of edges stored in 'combination' into a new choice.
     template<typename IdOf>
-    void expandCombination(uint64_t action, bool checkWriteConflicts, IdOf& idOf) {
+    void expandCombination(uint64_t action, storm::storage::PlayerIndex player, bool checkWriteConflicts, IdOf& idOf) {
         EvaluationContext<Arithmetic> preCtx{currentState, model.transientDefaults.data()};
         uint64_t const k = combination.size();
         ScratchChoice choice;
         choice.action = action;
+        choice.player = player;
         choice.markovian = false;
         choice.weight = one;
         bool hasRate = false;
@@ -466,7 +489,9 @@ class StateExpander {
         for (uint32_t e : combination) {
             auto const& edge = model.edges[e];
             if (edge.hasRate) {
-                rateProduct *= evaluator.evaluateReal(edge.rate, preCtx);
+                if (!model.ratesAtDestinations) {
+                    rateProduct *= evaluator.evaluateReal(edge.rate, preCtx);
+                }
                 hasRate = true;
             }
         }
@@ -479,11 +504,11 @@ class StateExpander {
                 case ModelKind::Ctmc:
                     break;
                 case ModelKind::Ma:
-                    STORM_LOG_THROW(k == 1, storm::exceptions::WrongFormatException, "Synchronizing edges with rates are not allowed in Markov automata.");
+                    STORM_LOG_THROW(k == 1, storm::exceptions::WrongFormatException, "Markovian edges in Markov automata must not synchronize with other edges.");
                     choice.markovian = true;
                     break;
-                case ModelKind::Mdp:
-                    STORM_LOG_THROW(false, storm::exceptions::WrongFormatException, "Edges with rates are not allowed in MDPs.");
+                default:
+                    STORM_LOG_THROW(false, storm::exceptions::WrongFormatException, "Edges with rates are not allowed in discrete-time nondeterministic models.");
             }
         }
         choice.entriesBegin = static_cast<uint32_t>(entries.size());
@@ -496,6 +521,22 @@ class StateExpander {
         choice.originsEnd = static_cast<uint32_t>(origins.size());
         choice.rewardsBegin = static_cast<uint32_t>(choiceRewards.size());
         choiceRewards.resize(choiceRewards.size() + actionRewardModels.size(), zero);
+
+        if (!actionRewardModels.empty()) {
+            // Rewards that depend on the source state and the action
+            for (uint64_t r = 0; r < actionRewardModels.size(); ++r) {
+                if (auto const& rewards = model.rewardModels[actionRewardModels[r]].actionRewards; rewards && action < rewards->size() && (*rewards)[action]) {
+                    choiceRewards[choice.rewardsBegin + r] = evaluator.evaluateReal(*(*rewards)[action], preCtx);
+                }
+            }
+        }
+
+        if (onlySelfLoops) {
+            entries.emplace_back(currentStateId, one);
+            choice.entriesEnd = static_cast<uint32_t>(entries.size());
+            choices.push_back(choice);
+            return;
+        }
 
         // Iterate over all combinations of destinations
         destCounters.assign(k, 0);
@@ -513,17 +554,21 @@ class StateExpander {
                 }
             }
             if (!storm::utility::isZero(probability)) {
+                checkFinite(probability, "probability or rate");
                 applyDestinations(k, checkWriteConflicts);
                 uint32_t const targetId = idOf(successorPointer);
                 entries.emplace_back(targetId, hasRate && model.kind != ModelKind::Dtmc ? Real(probability * rateProduct) : probability);
-                if (model.explorationChecks) {
+                if (model.explorationChecks || model.ratesAtDestinations) {
+                    STORM_LOG_THROW(!model.explorationChecks || probability >= zero, storm::exceptions::WrongFormatException,
+                                    "Negative probability or rate " << probability << " in state " << model.stateToString(currentState) << ".");
                     probabilitySum += probability;
                 }
                 if (!actionRewardModels.empty()) {
                     EvaluationContext<Arithmetic> postCtx{successorPointer, postTransientsPointer};
                     for (uint64_t r = 0; r < actionRewardModels.size(); ++r) {
-                        choiceRewards[choice.rewardsBegin + r] +=
-                            probability * evaluator.evaluateReal(model.rewardModels[actionRewardModels[r]].expression, postCtx);
+                        if (auto const& reward = model.rewardModels[actionRewardModels[r]].destinationReward) {
+                            choiceRewards[choice.rewardsBegin + r] += probability * evaluator.evaluateReal(*reward, postCtx);
+                        }
                     }
                 }
             }
@@ -539,7 +584,8 @@ class StateExpander {
                 break;
             }
         }
-        if (model.explorationChecks) {
+        bool const probabilitySumIsRate = hasRate && model.ratesAtDestinations;
+        if (model.explorationChecks && !probabilitySumIsRate) {
             bool ok;
             if constexpr (Arithmetic::IsExact) {
                 ok = probabilitySum == one;
@@ -551,10 +597,24 @@ class StateExpander {
                                                                                               << model.stateToString(currentState) << ".");
         }
         if (hasRate && model.kind != ModelKind::Dtmc) {
-            choice.weight = rateProduct;
+            choice.weight = probabilitySumIsRate ? probabilitySum : rateProduct;
+        }
+        if (hasRate) {
+            checkFinite(choice.weight, "rate");
+        }
+        for (uint64_t r = choice.rewardsBegin; r < choiceRewards.size(); ++r) {
+            checkFinite(choiceRewards[r], "action reward");
         }
         choice.entriesEnd = static_cast<uint32_t>(entries.size());
         choices.push_back(choice);
+    }
+
+    /// Floating point computations might yield infinity or NaN (e.g. due to a division by zero), which is not a valid probability, rate, or reward.
+    inline void checkFinite(Real const& value, char const* description) const {
+        if constexpr (!Arithmetic::IsExact) {
+            STORM_LOG_THROW(std::isfinite(value), storm::exceptions::WrongFormatException,
+                            "The " << description << " " << value << " in state " << model.stateToString(currentState) << " is not finite.");
+        }
     }
 
     /// Carries out the given assignment to a state variable. Right-hand sides are read from ctx.
@@ -564,11 +624,11 @@ class StateExpander {
                 writeStateVariable(target, assignment.index, assignment.constant, outOfBounds);
                 return;
             case CompiledAssignment::Shape::VarPlusConst:
-                if (int64_t v; !__builtin_add_overflow(layout.getVariable(assignment.source).read(ctx.state), assignment.constant, &v)) {
+                if (int64_t v; !__builtin_add_overflow(layout.getVariable(assignment.source).read(ctx.words), assignment.constant, &v)) {
                     writeStateVariable(target, assignment.index, v, outOfBounds);
                     return;
                 }
-                break;  // overflow: let the VM report it
+                break;  // overflow: let the evaluator report it
             case CompiledAssignment::Shape::General:
                 break;
         }
@@ -579,7 +639,7 @@ class StateExpander {
         auto const& pv = layout.getVariable(varIndex);
         if (!pv.inBounds(v)) {
             STORM_LOG_THROW(model.addOutOfBoundsState, storm::exceptions::WrongFormatException,
-                            "The assignment of value " << v << " to variable '" << pv.name << "' is out of bounds [" << pv.lower << ", " << pv.upper
+                            "The assignment of value " << v << " to variable '" << pv.name() << "' is out of bounds [" << pv.lower << ", " << pv.upper
                                                        << "] (in state " << model.stateToString(currentState) << ").");
             outOfBounds = true;
             return;
@@ -592,7 +652,7 @@ class StateExpander {
             int64_t const v = Arithmetic::toInt(value);
             auto const& [lower, upper] = *model.transientIntegerBounds[slot];
             STORM_LOG_THROW(v >= lower && v <= upper, storm::exceptions::WrongFormatException,
-                            "The assignment of value " << v << " to transient variable '" << model.transientSlots.getVariable(slot).getName()
+                            "The assignment of value " << v << " to transient variable '" << model.transientVariables.getVariable(slot).getName()
                                                        << "' is out of bounds.");
         }
         transients[slot] = value;
@@ -600,7 +660,7 @@ class StateExpander {
 
     inline void markWrite(uint32_t varIndex) {
         STORM_LOG_THROW(writeStamp[varIndex] != writeStampValue, storm::exceptions::WrongFormatException,
-                        "Multiple writes to variable '" << layout.getVariable(varIndex).name << "' in synchronizing edges (in state "
+                        "Multiple writes to variable '" << layout.getVariable(varIndex).name() << "' in synchronizing edges (in state "
                                                         << model.stateToString(currentState) << ").");
         writeStamp[varIndex] = writeStampValue;
     }
@@ -624,9 +684,11 @@ class StateExpander {
         bool outOfBounds = false;
         uint64_t* succ = successor.data();
         copyState<Words>(succ, currentState, size);
-        for (uint64_t j = 0; j < k; ++j) {
-            auto const& edge = model.edges[combination[j]];
-            layout.getVariable(model.automata[edge.automaton].locationVariable).write(succ, destinationsOfCombination[j]->targetLocation);
+        if (model.hasLocations) {
+            for (uint64_t j = 0; j < k; ++j) {
+                auto const& edge = model.edges[combination[j]];
+                layout.getVariable(model.automata[edge.automaton].locationVariable).write(succ, destinationsOfCombination[j]->targetLocation);
+            }
         }
         postTransientsPointer = model.transientDefaults.data();
         if (anyTransient) {
@@ -651,8 +713,10 @@ class StateExpander {
                                 markWrite(assignment.index);
                             }
                             writeStateAssignment(succ, assignment, ctx, outOfBounds);
-                        } else {
+                        } else if (assignment.target == CompiledAssignment::Target::TransientVariable) {
                             writeTransient(postTransients.data(), assignment.index, evaluator.evaluate(assignment.value, ctx));
+                        } else {
+                            writeArrayElement(succ, assignment, ctx, checkWriteConflicts, outOfBounds);
                         }
                     }
                 }
@@ -693,8 +757,10 @@ class StateExpander {
                                     markWrite(assignment.index);
                                 }
                                 writeStateAssignment(succ, assignment, ctx, outOfBounds);
-                            } else {
+                            } else if (assignment.target == CompiledAssignment::Target::TransientVariable) {
                                 writeTransient(postTransients.data(), assignment.index, evaluator.evaluate(assignment.value, ctx));
+                            } else {
+                                writeArrayElement(succ, assignment, ctx, checkWriteConflicts, outOfBounds);
                             }
                         }
                         ++levelCursor[j];
@@ -703,6 +769,41 @@ class StateExpander {
             }
         }
         successorPointer = outOfBounds ? outOfBoundsState.data() : succ;
+    }
+
+    /// Retrieves the state variable or transient slot that is accessed by the given assignment to an array element.
+    uint32_t resolveArrayElement(CompiledAssignment const& assignment, EvaluationContext<Arithmetic> const& ctx) {
+        auto const& access = model.arrayAccesses[assignment.index];
+        uint64_t position = 0;
+        uint32_t element = CompiledArrayAccess::NoElement;
+        bool inBounds = true;
+        for (auto const& index : access.indices) {
+            int64_t const value = evaluator.evaluateInt(index.value, ctx);
+            inBounds &= value >= 0 && value < index.size;
+            position += inBounds ? static_cast<uint64_t>(value) * index.stride : 0;
+        }
+        if (inBounds) {
+            element = access.elements[position];
+        }
+        STORM_LOG_THROW(element != CompiledArrayAccess::NoElement, storm::exceptions::OutOfRangeException,
+                        "Assignment to array '" << access.arrayName << "' uses an index that is out of bounds (in state " << model.stateToString(currentState)
+                                                << ").");
+        return element;
+    }
+
+    /// Executes an assignment to an array element
+    void writeArrayElement(uint64_t* succ, CompiledAssignment const& assignment, EvaluationContext<Arithmetic> const& ctx, bool checkWriteConflicts,
+                           bool& outOfBounds) {
+        CompiledAssignment elementAssignment = assignment;
+        elementAssignment.index = resolveArrayElement(assignment, ctx);
+        if (model.arrayAccesses[assignment.index].isTransient) {
+            writeTransient(postTransients.data(), elementAssignment.index, evaluator.evaluate(assignment.value, ctx));
+        } else {
+            if (checkWriteConflicts) {
+                markWrite(elementAssignment.index);
+            }
+            writeStateAssignment(succ, elementAssignment, ctx, outOfBounds);
+        }
     }
 
     void newWriteStamp() {
@@ -755,7 +856,7 @@ class StateExpander {
                 segment.choiceLabelBegin.push_back(segment.choiceLabelPool.size());
                 uint64_t const start = segment.choiceLabelPool.size();
                 for (auto g : group) {
-                    if (choices[g].action != storm::jani::Model::SILENT_ACTION_INDEX) {
+                    if (choices[g].action != SilentActionIndex) {
                         segment.choiceLabelPool.push_back(static_cast<uint32_t>(choices[g].action));
                     }
                 }
@@ -814,6 +915,9 @@ class StateExpander {
                 emit(group, nullptr);
             }
         }
+        if (model.kind == ModelKind::Smg) {
+            segment.statePlayers.push_back(getUniquePlayer());
+        }
         for (uint32_t c = 0; c < choices.size(); ++c) {
             if (!choices[c].markovian) {
                 group.assign(1, c);
@@ -823,9 +927,23 @@ class StateExpander {
         return flags;
     }
 
+    /// Retrieves the player that owns all choices of the current state.
+    storm::storage::PlayerIndex getUniquePlayer() const {
+        auto const player = choices.front().player;
+        for (auto const& c : choices) {
+            STORM_LOG_THROW(c.player != storm::storage::INVALID_PLAYER_INDEX, storm::exceptions::WrongFormatException,
+                            "The " << (c.action == SilentActionIndex ? std::string("module of an unlabeled command") : "action '" + model.getActionName(c.action) + "'")
+                                   << " that is enabled in state " << model.stateToString(currentState) << " is not owned by any player.");
+            STORM_LOG_THROW(c.player == player, storm::exceptions::WrongFormatException,
+                            "The player for state " << model.stateToString(currentState) << " is not unique. At least one choice is owned by player '" << player
+                                                    << "' while another is owned by player '" << c.player << "'.");
+        }
+        return player;
+    }
+
     CompiledModel<Arithmetic> const& model;
     StateLayout const& layout;
-    Evaluator<Arithmetic> evaluator;
+    CompiledExpressionEvaluator<Arithmetic> evaluator;
     StateSize<Words> size;
     Real one, zero;
     bool keepGenerationOrder{false};
@@ -835,6 +953,8 @@ class StateExpander {
     std::optional<uint64_t> outOfBoundsVariable;
 
     uint64_t const* currentState{nullptr};
+    uint32_t currentStateId{0};
+    bool onlySelfLoops{false};  // if true, each choice is replaced by a self-loop
     std::vector<Value> stateTransients, postTransients, levelTransients;
     std::vector<uint64_t> successor, levelState, outOfBoundsState;
     uint64_t const* successorPointer{nullptr};
@@ -863,4 +983,4 @@ class StateExpander {
     std::vector<Real> factors, rewardFactors;
 };
 
-}  // namespace storm::builder::janisparse
+}  // namespace storm::builder::sparsemodel

@@ -1,0 +1,76 @@
+{
+  "jani-version": 1,
+  "name": "arrays_and_functions",
+  "type": "mdp",
+  "features": ["arrays", "derived-operators", "functions"],
+  "actions": [{"name": "push"}, {"name": "swap"}],
+  "constants": [{"name": "N", "type": "int", "value": 3}],
+  "variables": [
+    {"name": "a", "type": {"kind": "array", "base": {"kind": "bounded", "base": "int", "lower-bound": 0, "upper-bound": 4}},
+     "initial-value": {"op": "ac", "var": "i", "length": "N", "exp": {"op": "+", "left": "i", "right": 1}}},
+    {"name": "flags", "type": {"kind": "array", "base": "bool"}, "initial-value": {"op": "av", "elements": [true, false]}},
+    {"name": "pos", "type": {"kind": "bounded", "base": "int", "lower-bound": 0, "upper-bound": 2}, "initial-value": 0},
+    {"name": "cost", "type": "real", "transient": true, "initial-value": 0}
+  ],
+  "functions": [
+    {"name": "inc", "type": "int", "parameters": [{"name": "v", "type": "int"}, {"name": "m", "type": "int"}],
+     "body": {"op": "%", "left": {"op": "+", "left": "v", "right": 1}, "right": "m"}},
+    {"name": "next", "type": "int", "parameters": [{"name": "v", "type": "int"}],
+     "body": {"op": "call", "function": "inc", "args": ["v", "N"]}}
+  ],
+  "automata": [
+    {
+      "name": "writer",
+      "functions": [
+        {"name": "weight", "type": "real", "parameters": [{"name": "v", "type": "int"}],
+         "body": {"op": "/", "left": {"op": "+", "left": "v", "right": 1}, "right": {"op": "+", "left": "v", "right": 2}}}
+      ],
+      "locations": [{"name": "l"}, {"name": "m"}],
+      "initial-locations": ["l"],
+      "edges": [
+        {"location": "l", "action": "push",
+         "guard": {"exp": {"op": "<", "left": {"op": "aa", "exp": "a", "index": "pos"}, "right": 4}},
+         "destinations": [
+           {"location": "l", "probability": {"exp": {"op": "call", "function": "weight", "args": [{"op": "aa", "exp": "a", "index": "pos"}]}},
+            "assignments": [
+              {"ref": {"op": "aa", "exp": "a", "index": "pos"}, "value": {"op": "call", "function": "inc", "args": [{"op": "aa", "exp": "a", "index": "pos"}, 5]}},
+              {"ref": "pos", "value": {"op": "call", "function": "next", "args": ["pos"]}},
+              {"ref": "cost", "value": {"op": "aa", "exp": "a", "index": {"op": "call", "function": "next", "args": ["pos"]}}}]},
+           {"location": "m",
+            "probability": {"exp": {"op": "-", "left": 1, "right": {"op": "call", "function": "weight", "args": [{"op": "aa", "exp": "a", "index": "pos"}]}}},
+            "assignments": [
+              {"ref": {"op": "aa", "exp": "flags", "index": {"op": "min", "left": "pos", "right": 1}},
+               "value": {"op": "¬", "exp": {"op": "aa", "exp": "flags", "index": {"op": "min", "left": "pos", "right": 1}}}}]}
+         ]},
+        {"location": "m",
+         "guard": {"exp": {"op": "aa", "exp": "flags", "index": 1}},
+         "destinations": [{"location": "l", "assignments": [{"ref": {"op": "aa", "exp": "a", "index": {"op": "%", "left": {"op": "aa", "exp": "a", "index": 0}, "right": "N"}}, "value": 0}]}]},
+        {"location": "m", "action": "swap",
+         "destinations": [{"location": "l", "assignments": [
+           {"ref": {"op": "aa", "exp": "a", "index": 0}, "value": {"op": "aa", "exp": "a", "index": 2}},
+           {"ref": {"op": "aa", "exp": "a", "index": 2}, "value": {"op": "aa", "exp": "a", "index": 0}}]}]}
+      ]
+    },
+    {
+      "name": "observer",
+      "variables": [{"name": "seen", "type": {"kind": "bounded", "base": "int", "lower-bound": 0, "upper-bound": 2}, "initial-value": 0}],
+      "locations": [{"name": "l"}],
+      "initial-locations": ["l"],
+      "edges": [
+        {"location": "l", "action": "swap",
+         "destinations": [{"location": "l", "assignments": [{"ref": "seen", "value": {"op": "call", "function": "next", "args": ["seen"]}}]}]},
+        {"location": "l", "action": "push", "destinations": [{"location": "l"}]}
+      ]
+    }
+  ],
+  "system": {
+    "elements": [{"automaton": "writer"}, {"automaton": "observer"}],
+    "syncs": [{"synchronise": ["push", "push"], "result": "push"}, {"synchronise": ["swap", "swap"], "result": "swap"}]
+  },
+  "properties": [
+    {"name": "full", "expression": {"op": "filter", "fun": "max", "states": {"op": "initial"}, "values":
+      {"op": "Pmax", "exp": {"op": "F", "exp": {"op": "=", "left": {"op": "aa", "exp": "a", "index": 2}, "right": 4}}}}},
+    {"name": "cost", "expression": {"op": "filter", "fun": "max", "states": {"op": "initial"}, "values":
+      {"op": "Emin", "exp": "cost", "accumulate": ["steps"], "reach": {"op": "=", "left": {"op": "aa", "exp": "a", "index": 2}, "right": 4}}}}
+  ]
+}

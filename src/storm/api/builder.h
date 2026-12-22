@@ -22,7 +22,7 @@
 #include "storm/generator/PrismNextStateGenerator.h"
 
 #include "storm/builder/ExplicitModelBuilder.h"
-#include "storm/builder/janisparse/JaniSparseModelBuilder.h"
+#include "storm/builder/sparsemodel/SparseModelBuilder.h"
 #include "storm/settings/SettingsManager.h"
 #include "storm/settings/modules/BuildSettings.h"
 
@@ -122,16 +122,20 @@ std::shared_ptr<storm::models::sparse::Model<ValueType>> buildSparseModel(
     storm::languages::SymbolicModelDescription const& model, storm::builder::BuilderOptions const& options,
     typename storm::builder::ExplicitModelBuilder<ValueType>::Options const& explorationOptions =
         typename storm::builder::ExplicitModelBuilder<ValueType>::Options()) {
-    if constexpr (std::is_same_v<ValueType, double> || std::is_same_v<ValueType, storm::RationalNumber>) {
-        if (model.isJaniModel() && storm::settings::hasModule<storm::settings::modules::BuildSettings>() &&
-            storm::settings::getModule<storm::settings::modules::BuildSettings>().isNewJaniBuilderSet()) {
-            auto settings = storm::builder::JaniSparseBuilderSettings::fromGlobalSettings();
-            settings.explorationOrder = explorationOptions.explorationOrder;
-            settings.explorationStateLimit = explorationOptions.explorationStateLimit;
-            settings.fixDeadlocks = explorationOptions.fixDeadlocks;
-            storm::builder::JaniSparseModelBuilder<ValueType> builder(model.asJaniModel(), options, settings);
-            return builder.build();
+    if (storm::settings::hasModule<storm::settings::modules::BuildSettings>() &&
+        storm::settings::getModule<storm::settings::modules::BuildSettings>().isNewSparseBuilderSet()) {
+        if constexpr (std::is_same_v<ValueType, double> || std::is_same_v<ValueType, storm::RationalNumber>) {
+            if (storm::builder::SparseModelBuilder<ValueType>::canHandle(model)) {
+                auto settings = storm::builder::SparseModelBuilderSettings::fromGlobalSettings();
+                settings.explorationOrder = explorationOptions.explorationOrder;
+                settings.explorationStateLimit = explorationOptions.explorationStateLimit;
+                settings.fixDeadlocks = explorationOptions.fixDeadlocks;
+                return storm::builder::SparseModelBuilder<ValueType>(model, options, settings).build();
+            }
         }
+        STORM_LOG_THROW(!storm::settings::getModule<storm::settings::modules::BuildSettings>().isPedanticSet(), storm::exceptions::NotSupportedException,
+                        "Pedantic mode is not supported for this kind of model.");
+        STORM_LOG_WARN("The new sparse model builder does not support this kind of model. Using the legacy builder instead.");
     }
     storm::builder::ExplicitModelBuilder<ValueType> builder = makeExplicitModelBuilder<ValueType>(model, options, nullptr, explorationOptions);
     return builder.build();

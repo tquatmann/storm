@@ -4,20 +4,21 @@
 #include <unordered_map>
 #include <vector>
 
-#include "storm/builder/janisparse/ExpressionProgram.h"
-#include "storm/builder/janisparse/StateLayout.h"
+#include "storm/storage/valuations/compiledexpressions/ExpressionCode.h"
+#include "storm/storage/valuations/compiledexpressions/PackedLayout.h"
 #include "storm/expressions/Expression.h"
 
 namespace storm::expressions {
 class BaseExpression;
 }
 
-namespace storm::builder::janisparse {
+namespace storm::storage::sparse::compiledexpressions {
 
 /*!
- * Maps expression variables that are not part of the packed state (i.e. transient variables) to slots.
+ * Maps expression variables that are not part of the packed valuation to slots. The user provides the values of these variables whenever an
+ * expression is evaluated (see EvaluationContext::unpackedValues). Examples are transient variables of JANI models or variables with rational values.
  */
-class TransientSlots {
+class UnpackedVariables {
    public:
     void add(storm::expressions::Variable const& variable, ValueKind kind);
     std::optional<uint64_t> getSlot(storm::expressions::Variable const& variable) const;
@@ -38,35 +39,37 @@ class TransientSlots {
 };
 
 /*!
- * Compiles Storm expressions into code for the expression VM. Performs JANI-compliant typing, constant folding and some peephole optimizations.
+ * Compiles Storm expressions into short lists of instructions that directly work on packed valuations.
+ * Performs type checking, constant folding, and some peephole optimizations.
  *
- * JANI-specific semantics that are handled here (and that differ from Storm's default expression evaluation):
+ * The semantics follows the JANI and PRISM languages. In particular (and in contrast to storm::expressions::ExpressionEvaluator):
  * - "/" is always a real division (also for integer operands).
  * - "%" computes the Euclidean remainder. Storm encodes x % y as ite(x >= 0, x mod y, (x mod y) + y) (PRISM semantics); this pattern is
  *   recognized and replaced by a Euclidean remainder.
  * - Integer arithmetic is exact or fails (overflow detection in default mode).
+ * - Reading an optional variable that has no value is an error.
  * - Reals that are used where integers are required (e.g. assigned to integer variables) must be integral.
  */
 template<typename Arithmetic>
 class ExpressionCompiler {
    public:
-    ExpressionCompiler(Program<Arithmetic>& program, StateLayout const& layout, TransientSlots const& transientSlots);
+    ExpressionCompiler(ExpressionCode<Arithmetic>& expressionCode, PackedLayout const& layout, UnpackedVariables const& unpackedVariables);
 
     /*!
      * Compiles the given expression. If a result kind is requested, the result is converted to that kind (Int->Real, Real->Int with integrality check).
      */
-    ExprRef compile(storm::expressions::Expression const& expression, std::optional<ValueKind> requestedKind = std::nullopt);
+    CompiledExpression compile(storm::expressions::Expression const& expression, std::optional<ValueKind> requestedKind = std::nullopt);
 
     /*!
      * Creates a constant expression
      */
-    ExprRef constant(typename Arithmetic::Real const& value);
-    ExprRef constantBool(bool value);
+    CompiledExpression constant(typename Arithmetic::Real const& value);
+    CompiledExpression constantBool(bool value);
 
     /*!
      * Evaluates a constant expression (as compiled by this compiler). Requires expr.isConstant.
      */
-    typename Arithmetic::Value constantValue(ExprRef const& expr) const;
+    typename Arithmetic::Value constantValue(CompiledExpression const& expr) const;
 
    private:
     struct Result {
@@ -75,6 +78,7 @@ class ExpressionCompiler {
     };
 
     Result gen(storm::expressions::BaseExpression const& expression);
+    Result genLoad(PackedVariable const& variable);
     Result genBinaryNumerical(storm::expressions::BaseExpression const& expression);
     Result genRelation(storm::expressions::BaseExpression const& expression);
     Result genIte(storm::expressions::BaseExpression const& expression);
@@ -84,16 +88,16 @@ class ExpressionCompiler {
     Result foldIfConstant(uint32_t start, Result r);
     void optimize(uint32_t start);
 
-    uint32_t emit(Instr const& instr);
+    uint32_t emit(Instruction const& instr);
     void push(int delta);
     void emitPushInt(int64_t value);
     void emitPushReal(typename Arithmetic::Real const& value);
     void emitPushValue(typename Arithmetic::Value const& value, ValueKind kind);
 
-    Program<Arithmetic>& program;
-    StateLayout const& layout;
-    TransientSlots const& transientSlots;
+    ExpressionCode<Arithmetic>& expressionCode;
+    PackedLayout const& layout;
+    UnpackedVariables const& unpackedVariables;
     int64_t depth{0};
 };
 
-}  // namespace storm::builder::janisparse
+}  // namespace storm::storage::sparse::compiledexpressions

@@ -8,18 +8,15 @@
 
 #include "storm/builder/BuilderOptions.h"
 #include "storm/builder/ExplorationOrder.h"
+#include "storm/languages/SymbolicModelDescription.h"
 #include "storm/models/sparse/Model.h"
-
-namespace storm::jani {
-class Model;
-}
 
 namespace storm::builder {
 
 /*!
- * Settings of the JANI sparse model builder that are not covered by storm::builder::BuilderOptions.
+ * Settings of the sparse model builder that are not covered by storm::builder::BuilderOptions.
  */
-struct JaniSparseBuilderSettings {
+struct SparseModelBuilderSettings {
     enum class StorageKind {
         Auto,        // Sequential for one thread, Sharded otherwise
         Sequential,  // only for a single thread
@@ -42,6 +39,9 @@ struct JaniSparseBuilderSettings {
     ExplorationOrder explorationOrder{ExplorationOrder::Bfs};
     std::optional<uint64_t> explorationStateLimit;
     bool fixDeadlocks{true};
+    /// If true, all computations during model building use integers and rational numbers of arbitrary precision (pedantic mode). The results are only
+    /// converted to the value type of the model at the very end. This is always the case if the value type is storm::RationalNumber.
+    bool exactArithmetic{false};
     /// Print timing and memory statistics.
     bool printStatistics{false};
     /// Exploration fails with an OutOfRangeException if the model has more states. Values above the (default) maximum of 2^32 - 2 are ignored.
@@ -49,10 +49,10 @@ struct JaniSparseBuilderSettings {
     uint64_t maximalNumberOfStates{std::numeric_limits<uint64_t>::max()};
 
     /// Creates the settings from the global settings (BuildSettings).
-    static JaniSparseBuilderSettings fromGlobalSettings();
+    static SparseModelBuilderSettings fromGlobalSettings();
 };
 
-struct JaniSparseBuilderStatistics {
+struct SparseModelBuilderStatistics {
     double preprocessingSeconds{0};
     double explorationSeconds{0};
     double assemblySeconds{0};
@@ -68,31 +68,39 @@ struct JaniSparseBuilderStatistics {
 };
 
 /*!
- * Builds a sparse model from a JANI model (from scratch, i.e., without NextStateGenerator / ExplicitModelBuilder).
+ * Builds a sparse model from a JANI or PRISM model.
  *
- * ValueType double uses 64-bit integers and doubles for evaluating expressions (default mode).
- * ValueType storm::RationalNumber uses arbitrary precision rationals for all numerical computations (pedantic mode).
+ * In contrast to ExplicitModelBuilder (which uses a NextStateGenerator), the model is first compiled into a representation that is optimized for state
+ * space exploration (see sparsemodel::CompiledModel). Exploration can use multiple threads.
+ *
+ * By default, expressions are evaluated using 64-bit integers (with overflow detection) and doubles.
+ * If the ValueType is storm::RationalNumber or if SparseModelBuilderSettings::exactArithmetic is set, numbers of arbitrary precision are used.
+ *
+ * Supported model types are DTMCs, CTMCs, MDPs, and Markov automata as well as POMDPs and SMGs (PRISM only).
  */
 template<typename ValueType>
-class JaniSparseModelBuilder {
+class SparseModelBuilder {
    public:
-    JaniSparseModelBuilder(storm::jani::Model const& model, BuilderOptions const& options,
-                           JaniSparseBuilderSettings const& settings = JaniSparseBuilderSettings());
+    SparseModelBuilder(storm::languages::SymbolicModelDescription const& model, BuilderOptions const& options,
+                       SparseModelBuilderSettings const& settings = SparseModelBuilderSettings());
 
     std::shared_ptr<storm::models::sparse::Model<ValueType>> build();
 
-    JaniSparseBuilderStatistics const& getStatistics() const {
+    SparseModelBuilderStatistics const& getStatistics() const {
         return statistics;
     }
 
     /// Quick check whether the builder supports the given model (over-approximation).
-    static bool canHandle(storm::jani::Model const& model);
+    static bool canHandle(storm::languages::SymbolicModelDescription const& model);
 
    private:
-    storm::jani::Model const& model;
+    template<typename Arithmetic>
+    std::shared_ptr<storm::models::sparse::Model<ValueType>> buildWithArithmetic();
+
+    storm::languages::SymbolicModelDescription model;
     BuilderOptions options;
-    JaniSparseBuilderSettings settings;
-    JaniSparseBuilderStatistics statistics;
+    SparseModelBuilderSettings settings;
+    SparseModelBuilderStatistics statistics;
 };
 
 }  // namespace storm::builder

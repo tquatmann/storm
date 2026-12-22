@@ -1,5 +1,6 @@
-#include "storm/builder/janisparse/ExpressionCompiler.h"
+#include "storm/storage/valuations/compiledexpressions/ExpressionCompiler.h"
 
+#include <algorithm>
 #include <limits>
 #include <sstream>
 
@@ -21,344 +22,21 @@
 #include "storm/expressions/VariableExpression.h"
 #include "storm/utility/constants.h"
 
-namespace storm::builder::janisparse {
-
-void throwEvaluationError(std::string const& message) {
-    STORM_LOG_THROW(false, storm::exceptions::WrongFormatException, "Error while evaluating an expression of the JANI model: " << message);
-}
-
-namespace detail {
-void throwOverflow(char const* op, int64_t a, int64_t b) {
-    std::stringstream ss;
-    ss << "Integer overflow while computing " << a << " " << op << " " << b
-       << ". JANI integers are unbounded; consider the pedantic (exact) mode, which uses arbitrary precision arithmetic.";
-    throwEvaluationError(ss.str());
-}
-}  // namespace detail
-
-int64_t ExactArithmetic::toInt(Value const& v) {
-    if (!storm::utility::isInteger(v)) {
-        std::stringstream ss;
-        ss << "The value " << v << " is used where an integer is required but it is not integral.";
-        throwEvaluationError(ss.str());
-    }
-    static storm::RationalNumber const minInt64(rationalFromInt(std::numeric_limits<int64_t>::min()));
-    static storm::RationalNumber const maxInt64(rationalFromInt(std::numeric_limits<int64_t>::max()));
-    if (v < minInt64 || v > maxInt64) {
-        std::stringstream ss;
-        ss << "The integer value " << v << " can not be stored in a state variable (exceeds 64 bits).";
-        throwEvaluationError(ss.str());
-    }
-    return storm::utility::convertNumber<int64_t>(v);
-}
+namespace storm::storage::sparse::compiledexpressions {
 
 // ----------------------------------------------------------------------------------------------------------------
-// Exact VM
+// UnpackedVariables
 // ----------------------------------------------------------------------------------------------------------------
 
-namespace {
-using Q = storm::RationalNumber;
-
-Q exactEuclideanModulo(Q const& a, Q const& b) {
-    if (carl::isZero(b)) {
-        throwEvaluationError("Modulo by zero.");
-    }
-    Q const absB = b < Q(0) ? Q(-b) : b;
-    return a - absB * storm::utility::floor<Q>(a / absB);
-}
-
-Q exactTruncatedModulo(Q const& a, Q const& b) {
-    if (carl::isZero(b)) {
-        throwEvaluationError("Modulo by zero.");
-    }
-    Q const quotient = a / b;
-    Q const truncated = quotient < Q(0) ? storm::utility::ceil<Q>(quotient) : storm::utility::floor<Q>(quotient);
-    return a - b * truncated;
-}
-
-Q exactPow(Q const& base, Q const& exponent) {
-    if (!storm::utility::isInteger(exponent)) {
-        std::stringstream ss;
-        ss << "Can not compute " << base << "^" << exponent << " exactly (non-integral exponent).";
-        throwEvaluationError(ss.str());
-    }
-    int64_t const e = ExactArithmetic::toInt(exponent);
-    if (e < 0) {
-        if (carl::isZero(base)) {
-            throwEvaluationError("Division by zero in power with negative exponent.");
-        }
-        return storm::utility::one<Q>() / storm::utility::pow<Q>(base, -e);
-    }
-    return storm::utility::pow<Q>(base, e);
-}
-}  // namespace
-
-template<>
-void Evaluator<ExactArithmetic>::run(uint32_t start, EvaluationContext<ExactArithmetic> const& ctx) {
-    Instr const* const code = program->code.data();
-    Instr const* pc = code + start;
-    Value* sp = stack.data() - 1;
-    uint64_t const* const state = ctx.state;
-    auto boolValue = [](bool b) { return b ? storm::utility::one<Q>() : storm::utility::zero<Q>(); };
-    while (true) {
-        switch (pc->op) {
-            case Op::PushInt:
-                *(++sp) = rationalFromInt(pc->imm.i);
-                break;
-            case Op::PushReal:
-                *(++sp) = program->realPool[pc->a];
-                break;
-            case Op::LoadVar:
-                *(++sp) = rationalFromInt(static_cast<int64_t>(((state[pc->a] >> pc->shift) & pc->mask) + static_cast<uint64_t>(pc->imm.i)));
-                break;
-            case Op::LoadVarStraddle: {
-                uint64_t raw = (state[pc->a] >> pc->shift) | (state[pc->a + 1] << (64 - pc->shift));
-                *(++sp) = rationalFromInt(static_cast<int64_t>((raw & pc->mask) + static_cast<uint64_t>(pc->imm.i)));
-                break;
-            }
-            case Op::LoadTransient:
-                *(++sp) = ctx.transients[pc->a];
-                break;
-            case Op::IntToReal:
-            case Op::IntToRealSecond:
-            case Op::Nop:
-                break;
-            case Op::RealToIntExact:
-                if (!storm::utility::isInteger(*sp)) {
-                    std::stringstream ss;
-                    ss << "The value " << *sp << " is used where an integer is required but it is not integral.";
-                    throwEvaluationError(ss.str());
-                }
-                break;
-            case Op::Pop:
-                --sp;
-                break;
-            case Op::Jump:
-                pc = code + pc->a;
-                continue;
-            case Op::JumpIfFalsePop:
-                if (carl::isZero(*(sp--))) {
-                    pc = code + pc->a;
-                    continue;
-                }
-                break;
-            case Op::JumpIfFalseKeep:
-                if (carl::isZero(*sp)) {
-                    pc = code + pc->a;
-                    continue;
-                }
-                --sp;
-                break;
-            case Op::JumpIfTrueKeep:
-                if (!carl::isZero(*sp)) {
-                    pc = code + pc->a;
-                    continue;
-                }
-                --sp;
-                break;
-            case Op::Not:
-                *sp = boolValue(carl::isZero(*sp));
-                break;
-            case Op::Xor:
-                --sp;
-                *sp = boolValue(carl::isZero(*sp) != carl::isZero(sp[1]));
-                break;
-            case Op::NegI:
-            case Op::NegR:
-                *sp = -*sp;
-                break;
-            case Op::AddI:
-            case Op::AddR:
-                --sp;
-                *sp += sp[1];
-                break;
-            case Op::SubI:
-            case Op::SubR:
-                --sp;
-                *sp -= sp[1];
-                break;
-            case Op::MulI:
-            case Op::MulR:
-                --sp;
-                *sp *= sp[1];
-                break;
-            case Op::MinI:
-            case Op::MinR:
-                --sp;
-                if (sp[1] < *sp) {
-                    *sp = sp[1];
-                }
-                break;
-            case Op::MaxI:
-            case Op::MaxR:
-                --sp;
-                if (sp[1] > *sp) {
-                    *sp = sp[1];
-                }
-                break;
-            case Op::ModI:
-            case Op::ModR:
-                --sp;
-                *sp = exactTruncatedModulo(*sp, sp[1]);
-                break;
-            case Op::EModI:
-            case Op::EModR:
-                --sp;
-                *sp = exactEuclideanModulo(*sp, sp[1]);
-                break;
-            case Op::DivR:
-                --sp;
-                if (carl::isZero(sp[1])) {
-                    throwEvaluationError("Division by zero.");
-                }
-                *sp /= sp[1];
-                break;
-            case Op::PowR:
-                --sp;
-                *sp = exactPow(*sp, sp[1]);
-                break;
-            case Op::SquareR:
-                --sp;
-                *sp = *sp * *sp;
-                break;
-            case Op::LogR:
-            case Op::Sin:
-            case Op::Cos:
-                throwEvaluationError("Logarithms and trigonometric functions can not be evaluated exactly (pedantic mode).");
-            case Op::Floor:
-                *sp = storm::utility::floor<Q>(*sp);
-                break;
-            case Op::Ceil:
-                *sp = storm::utility::ceil<Q>(*sp);
-                break;
-            case Op::EqI:
-            case Op::EqR:
-                --sp;
-                *sp = boolValue(*sp == sp[1]);
-                break;
-            case Op::NeI:
-            case Op::NeR:
-                --sp;
-                *sp = boolValue(*sp != sp[1]);
-                break;
-            case Op::LtI:
-            case Op::LtR:
-                --sp;
-                *sp = boolValue(*sp < sp[1]);
-                break;
-            case Op::LeI:
-            case Op::LeR:
-                --sp;
-                *sp = boolValue(*sp <= sp[1]);
-                break;
-            case Op::GtI:
-            case Op::GtR:
-                --sp;
-                *sp = boolValue(*sp > sp[1]);
-                break;
-            case Op::GeI:
-            case Op::GeR:
-                --sp;
-                *sp = boolValue(*sp >= sp[1]);
-                break;
-            case Op::AtLeastOne:
-            case Op::AtMostOne:
-            case Op::ExactlyOne: {
-                uint64_t count = 0;
-                for (uint32_t k = 0; k < pc->a; ++k) {
-                    count += !carl::isZero(sp[-static_cast<int64_t>(k)]);
-                }
-                sp -= pc->a - 1;
-                *sp = boolValue((pc->op == Op::AtLeastOne) ? (count >= 1) : ((pc->op == Op::AtMostOne) ? (count <= 1) : (count == 1)));
-                break;
-            }
-            case Op::VarEqConst:
-            case Op::VarNeConst:
-            case Op::VarLtConst:
-            case Op::VarLeConst:
-            case Op::VarGtConst:
-            case Op::VarGeConst: {
-                int64_t const raw = static_cast<int64_t>((state[pc->a] >> pc->shift) & pc->mask);
-                bool r;
-                switch (pc->op) {
-                    case Op::VarEqConst:
-                        r = raw == pc->imm.i;
-                        break;
-                    case Op::VarNeConst:
-                        r = raw != pc->imm.i;
-                        break;
-                    case Op::VarLtConst:
-                        r = raw < pc->imm.i;
-                        break;
-                    case Op::VarLeConst:
-                        r = raw <= pc->imm.i;
-                        break;
-                    case Op::VarGtConst:
-                        r = raw > pc->imm.i;
-                        break;
-                    default:
-                        r = raw >= pc->imm.i;
-                        break;
-                }
-                *(++sp) = boolValue(r);
-                break;
-            }
-            case Op::Ret:
-                STORM_LOG_ASSERT(sp == stack.data(), "Unexpected stack state after evaluation.");
-                return;
-            case Op::LoadVarReal:
-            case Op::Square:
-            case Op::AddIImm:
-            case Op::SubIImm:
-            case Op::MulIImm:
-            case Op::RSubIImm:
-            case Op::AddRImm:
-            case Op::SubRImm:
-            case Op::MulRImm:
-            case Op::DivRImm:
-            case Op::RSubRImm:
-            case Op::RDivRImm:
-            case Op::VarEqConstJF:
-            case Op::VarNeConstJF:
-            case Op::VarLtConstJF:
-            case Op::VarLeConstJF:
-            case Op::VarGtConstJF:
-            case Op::VarGeConstJF:
-            case Op::VarEqConstJFPop:
-            case Op::VarNeConstJFPop:
-            case Op::VarLtConstJFPop:
-            case Op::VarLeConstJFPop:
-            case Op::VarGtConstJFPop:
-            case Op::VarGeConstJFPop:
-            case Op::LoadVarRet:
-            case Op::LoadTransientRet:
-            case Op::VarEqConstRet:
-            case Op::VarNeConstRet:
-            case Op::VarLtConstRet:
-            case Op::VarLeConstRet:
-            case Op::VarGtConstRet:
-            case Op::VarGeConstRet:
-            case Op::NumOps:
-                STORM_LOG_ASSERT(false, "Invalid opcode (fused instructions are not used in pedantic mode).");
-                return;
-        }
-        ++pc;
-    }
-}
-
-// ----------------------------------------------------------------------------------------------------------------
-// TransientSlots
-// ----------------------------------------------------------------------------------------------------------------
-
-void TransientSlots::add(storm::expressions::Variable const& variable, ValueKind kind) {
+void UnpackedVariables::add(storm::expressions::Variable const& variable, ValueKind kind) {
     bool const inserted = lookup.emplace(variable.getIndex(), kinds.size()).second;
-    STORM_LOG_ASSERT(inserted, "Transient variable added twice.");
+    STORM_LOG_ASSERT(inserted, "Variable added twice.");
     (void)inserted;
     kinds.push_back(kind);
     variables.push_back(variable);
 }
 
-std::optional<uint64_t> TransientSlots::getSlot(storm::expressions::Variable const& variable) const {
+std::optional<uint64_t> UnpackedVariables::getSlot(storm::expressions::Variable const& variable) const {
     if (auto it = lookup.find(variable.getIndex()); it != lookup.end()) {
         return it->second;
     }
@@ -388,25 +66,25 @@ bool isNumeric(ValueKind k) {
 }  // namespace
 
 template<typename Arithmetic>
-ExpressionCompiler<Arithmetic>::ExpressionCompiler(Program<Arithmetic>& program, StateLayout const& layout, TransientSlots const& transientSlots)
-    : program(program), layout(layout), transientSlots(transientSlots) {}
+ExpressionCompiler<Arithmetic>::ExpressionCompiler(ExpressionCode<Arithmetic>& expressionCode, PackedLayout const& layout, UnpackedVariables const& unpackedVariables)
+    : expressionCode(expressionCode), layout(layout), unpackedVariables(unpackedVariables) {}
 
 template<typename Arithmetic>
-uint32_t ExpressionCompiler<Arithmetic>::emit(Instr const& instr) {
-    program.code.push_back(instr);
-    return static_cast<uint32_t>(program.code.size() - 1);
+uint32_t ExpressionCompiler<Arithmetic>::emit(Instruction const& instr) {
+    expressionCode.instructions.push_back(instr);
+    return static_cast<uint32_t>(expressionCode.instructions.size() - 1);
 }
 
 template<typename Arithmetic>
 void ExpressionCompiler<Arithmetic>::push(int delta) {
     depth += delta;
     STORM_LOG_ASSERT(depth >= 0, "Negative stack depth.");
-    program.maxStackDepth = std::max<uint32_t>(program.maxStackDepth, static_cast<uint32_t>(depth));
+    expressionCode.maxStackDepth = std::max<uint32_t>(expressionCode.maxStackDepth, static_cast<uint32_t>(depth));
 }
 
 template<typename Arithmetic>
 void ExpressionCompiler<Arithmetic>::emitPushInt(int64_t value) {
-    Instr instr{Op::PushInt};
+    Instruction instr{Op::PushInt};
     instr.imm.i = value;
     emit(instr);
     push(1);
@@ -414,10 +92,10 @@ void ExpressionCompiler<Arithmetic>::emitPushInt(int64_t value) {
 
 template<typename Arithmetic>
 void ExpressionCompiler<Arithmetic>::emitPushReal(typename Arithmetic::Real const& value) {
-    Instr instr{Op::PushReal};
+    Instruction instr{Op::PushReal};
     if constexpr (Arithmetic::IsExact) {
-        instr.a = static_cast<uint32_t>(program.realPool.size());
-        program.realPool.push_back(value);
+        instr.a = static_cast<uint32_t>(expressionCode.realPool.size());
+        expressionCode.realPool.push_back(value);
     } else {
         instr.imm.d = value;
     }
@@ -448,10 +126,10 @@ void ExpressionCompiler<Arithmetic>::coerce(Result& r, ValueKind target) {
         return;
     }
     STORM_LOG_THROW(isNumeric(r.kind) && isNumeric(target), storm::exceptions::WrongFormatException,
-                    "Type error in JANI expression: expected " << kindToString(target) << " but got " << kindToString(r.kind) << ".");
-    uint32_t const start = static_cast<uint32_t>(program.code.size());
+                    "Type error in expression: expected " << kindToString(target) << " but got " << kindToString(r.kind) << ".");
+    uint32_t const start = static_cast<uint32_t>(expressionCode.instructions.size());
     // Find the start of the code of r (only needed for folding constants): if r is constant, it is a single push instruction.
-    emit(Instr{target == ValueKind::Real ? Op::IntToReal : Op::RealToIntExact});
+    emit(Instruction{target == ValueKind::Real ? Op::IntToReal : Op::RealToIntExact});
     r.kind = target;
     if (r.isConstant) {
         r = foldIfConstant(start - 1, r);
@@ -460,21 +138,21 @@ void ExpressionCompiler<Arithmetic>::coerce(Result& r, ValueKind target) {
 
 template<typename Arithmetic>
 typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::foldIfConstant(uint32_t start, Result r) {
-    if (!r.isConstant || program.code.size() - start <= 1) {
+    if (!r.isConstant || expressionCode.instructions.size() - start <= 1) {
         return r;
     }
-    program.code.push_back(Instr{Op::Ret});
+    expressionCode.instructions.push_back(Instruction{Op::Ret});
     try {
-        Evaluator<Arithmetic> evaluator(program);
+        CompiledExpressionEvaluator<Arithmetic> evaluator(expressionCode);
         EvaluationContext<Arithmetic> ctx;
-        typename Arithmetic::Value value = evaluator.evaluate(ExprRef{start, r.kind, false}, ctx);
-        program.code.resize(start);
+        typename Arithmetic::Value value = evaluator.evaluate(CompiledExpression{start, r.kind, false}, ctx);
+        expressionCode.instructions.resize(start);
         depth -= 1;
         emitPushValue(value, r.kind);
         return r;
     } catch (storm::exceptions::BaseException const&) {
         // Evaluation failed (e.g. division by zero in an unreachable branch). Keep the code; errors will be raised at runtime if it is ever executed.
-        program.code.pop_back();
+        expressionCode.instructions.pop_back();
         r.isConstant = false;
         return r;
     }
@@ -492,7 +170,8 @@ Op shiftComparison(Op op, Op base) {
 }
 /// Instructions that only push a single value (and read nothing from the stack)
 bool isLeaf(Op op) {
-    return op == Op::LoadVar || op == Op::LoadVarReal || op == Op::LoadVarStraddle || op == Op::LoadTransient || op == Op::PushInt || op == Op::PushReal;
+    return op == Op::LoadVar || op == Op::LoadVarReal || op == Op::LoadVarStraddle || op == Op::LoadVarChecked || op == Op::LoadVarSigned ||
+           op == Op::LoadVarDouble || op == Op::LoadUnpacked || op == Op::PushInt || op == Op::PushReal;
 }
 
 /*!
@@ -506,25 +185,25 @@ class Peephole {
     // Fusing only shrinks distances, except for duplicated Ret instructions (at most one per instruction in between): new <= 2 * old.
     static constexpr uint32_t MaxFusedDistance = 30000;
 
-    void append(Instr instr, bool pinned, uint32_t target, uint32_t distance) {
+    void append(Instruction instr, bool pinned, uint32_t target, uint32_t distance) {
         if (!pinned && !out.empty() && tryFuse(instr, target, distance)) {
             return;
         }
         push(instr, pinned, target);
     }
 
-    std::vector<Instr> out;
+    std::vector<Instruction> out;
     std::vector<bool> pinned;      // true if the instruction is a jump target
     std::vector<uint32_t> target;  // old index of the jump target (or NoTarget)
 
    private:
-    void push(Instr const& instr, bool pin, uint32_t t) {
+    void push(Instruction const& instr, bool pin, uint32_t t) {
         out.push_back(instr);
         pinned.push_back(pin);
         target.push_back(t);
     }
-    Instr pop(bool& pin) {
-        Instr result = out.back();
+    Instruction pop(bool& pin) {
+        Instruction result = out.back();
         pin = pinned.back();
         out.pop_back();
         pinned.pop_back();
@@ -532,8 +211,8 @@ class Peephole {
         return result;
     }
 
-    bool tryFuse(Instr const& instr, uint32_t t, uint32_t distance) {
-        Instr& last = out.back();
+    bool tryFuse(Instruction const& instr, uint32_t t, uint32_t distance) {
+        Instruction& last = out.back();
         switch (instr.op) {
             case Op::IntToReal:
                 if (last.op == Op::PushInt) {
@@ -550,15 +229,15 @@ class Peephole {
                 if (isLeaf(last.op) && target.back() == NoTarget) {
                     // [L, IntToRealSecond] -> [IntToReal, L]. The pin stays with the position.
                     bool pin;
-                    Instr leaf = pop(pin);
-                    append(Instr{Op::IntToReal}, pin, NoTarget, 0);
+                    Instruction leaf = pop(pin);
+                    append(Instruction{Op::IntToReal}, pin, NoTarget, 0);
                     append(leaf, false, NoTarget, 0);
                     return true;
                 }
                 return false;
             case Op::SquareR:
                 if (last.op == Op::PushReal || last.op == Op::PushInt) {
-                    last = Instr{Op::Square};  // the (constant) exponent is no longer pushed
+                    last = Instruction{Op::Square};  // the (constant) exponent is no longer pushed
                     return true;
                 }
                 return false;
@@ -579,9 +258,9 @@ class Peephole {
                 }
                 return false;
             case Op::Ret:
-                if (last.op == Op::LoadVar || last.op == Op::LoadTransient || isVarConstComparison(last.op)) {
+                if (last.op == Op::LoadVar || last.op == Op::LoadUnpacked || isVarConstComparison(last.op)) {
                     last.op = last.op == Op::LoadVar ? Op::LoadVarRet
-                                                     : (last.op == Op::LoadTransient ? Op::LoadTransientRet : shiftComparison(last.op, Op::VarEqConstRet));
+                                                     : (last.op == Op::LoadUnpacked ? Op::LoadUnpackedRet : shiftComparison(last.op, Op::VarEqConstRet));
                     return true;
                 }
                 return false;
@@ -593,7 +272,7 @@ class Peephole {
     bool fuseBinaryWithConstant(Op op) {
         bool const isInt = op == Op::AddI || op == Op::SubI || op == Op::MulI;
         Op const constantOp = isInt ? Op::PushInt : Op::PushReal;
-        Instr& last = out.back();
+        Instruction& last = out.back();
         if (last.op == constantOp) {
             // [x, c, op] -> [x, opImm c]
             if (op == Op::DivR && last.imm.d == 0.0) {
@@ -626,7 +305,7 @@ class Peephole {
                 case Op::MulR: fused = Op::MulRImm; break;
                 default: fused = Op::RDivRImm; break;
             }
-            Instr constant = out[n - 2];
+            Instruction constant = out[n - 2];
             out[n - 2] = last;
             last = constant;
             last.op = fused;
@@ -639,12 +318,12 @@ class Peephole {
 
 template<typename Arithmetic>
 void ExpressionCompiler<Arithmetic>::optimize(uint32_t start) {
-    auto& code = program.code;
+    auto& code = expressionCode.instructions;
     uint32_t const end = static_cast<uint32_t>(code.size());
 
     // Jump threading
     for (uint32_t i = start; i < end; ++i) {
-        Instr& instr = code[i];
+        Instruction& instr = code[i];
         if (instr.op == Op::JumpIfFalseKeep || instr.op == Op::JumpIfTrueKeep || instr.op == Op::Jump) {
             // The value on the stack is the same at the target, so the target's jump is taken as well.
             while (code[instr.a].op == instr.op) {
@@ -657,7 +336,7 @@ void ExpressionCompiler<Arithmetic>::optimize(uint32_t start) {
             instr.a = code[instr.a].a;
         }
         if (instr.op == Op::Jump && code[instr.a].op == Op::Ret) {
-            instr = Instr{Op::Ret};
+            instr = Instruction{Op::Ret};
         }
     }
 
@@ -671,7 +350,7 @@ void ExpressionCompiler<Arithmetic>::optimize(uint32_t start) {
     Peephole peephole;
     std::vector<uint32_t> newIndex(end - start);
     for (uint32_t i = start; i < end; ++i) {
-        Instr const instr = code[i];
+        Instruction const instr = code[i];
         bool const jump = isJump(instr.op);
         newIndex[i - start] = static_cast<uint32_t>(peephole.out.size());
         if (instr.op == Op::Ret && isTarget[i - start] && !peephole.out.empty()) {
@@ -710,9 +389,9 @@ void ExpressionCompiler<Arithmetic>::optimize(uint32_t start) {
 }
 
 template<typename Arithmetic>
-ExprRef ExpressionCompiler<Arithmetic>::compile(storm::expressions::Expression const& expression, std::optional<ValueKind> requestedKind) {
+CompiledExpression ExpressionCompiler<Arithmetic>::compile(storm::expressions::Expression const& expression, std::optional<ValueKind> requestedKind) {
     STORM_LOG_THROW(expression.isInitialized(), storm::exceptions::InvalidArgumentException, "Can not compile uninitialized expression.");
-    uint32_t const start = static_cast<uint32_t>(program.code.size());
+    uint32_t const start = static_cast<uint32_t>(expressionCode.instructions.size());
     depth = 0;
     Result r;
     try {
@@ -723,46 +402,91 @@ ExprRef ExpressionCompiler<Arithmetic>::compile(storm::expressions::Expression c
     } catch (storm::exceptions::BaseException const& e) {
         STORM_LOG_THROW(false, storm::exceptions::WrongFormatException, "Unable to compile expression '" << expression << "': " << e.what());
     }
-    emit(Instr{Op::Ret});
+    emit(Instruction{Op::Ret});
     STORM_LOG_ASSERT(depth == 1, "Unexpected stack depth after compilation.");
     if constexpr (!Arithmetic::IsExact) {
         if (!r.isConstant) {
             optimize(start);
         }
     }
-    return ExprRef{start, r.kind, r.isConstant};
+    return CompiledExpression{start, r.kind, r.isConstant};
 }
 
 template<typename Arithmetic>
-ExprRef ExpressionCompiler<Arithmetic>::constant(typename Arithmetic::Real const& value) {
-    uint32_t const start = static_cast<uint32_t>(program.code.size());
+CompiledExpression ExpressionCompiler<Arithmetic>::constant(typename Arithmetic::Real const& value) {
+    uint32_t const start = static_cast<uint32_t>(expressionCode.instructions.size());
     depth = 0;
     emitPushReal(value);
-    emit(Instr{Op::Ret});
-    return ExprRef{start, ValueKind::Real, true};
+    emit(Instruction{Op::Ret});
+    return CompiledExpression{start, ValueKind::Real, true};
 }
 
 template<typename Arithmetic>
-ExprRef ExpressionCompiler<Arithmetic>::constantBool(bool value) {
-    uint32_t const start = static_cast<uint32_t>(program.code.size());
+CompiledExpression ExpressionCompiler<Arithmetic>::constantBool(bool value) {
+    uint32_t const start = static_cast<uint32_t>(expressionCode.instructions.size());
     depth = 0;
     emitPushInt(value ? 1 : 0);
-    emit(Instr{Op::Ret});
-    return ExprRef{start, ValueKind::Bool, true};
+    emit(Instruction{Op::Ret});
+    return CompiledExpression{start, ValueKind::Bool, true};
 }
 
 template<typename Arithmetic>
-typename Arithmetic::Value ExpressionCompiler<Arithmetic>::constantValue(ExprRef const& expr) const {
+typename Arithmetic::Value ExpressionCompiler<Arithmetic>::constantValue(CompiledExpression const& expr) const {
     STORM_LOG_ASSERT(expr.isConstant, "Expression is not constant.");
-    Evaluator<Arithmetic> evaluator(program);
+    CompiledExpressionEvaluator<Arithmetic> evaluator(expressionCode);
     EvaluationContext<Arithmetic> ctx;
     return evaluator.evaluate(expr, ctx);
 }
 
 template<typename Arithmetic>
+typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::genLoad(PackedVariable const& variable) {
+    if (variable.presenceBit) {
+        Instruction check{Op::RequirePresent};
+        check.a = *variable.presenceBit / 64;
+        check.shift = static_cast<uint8_t>(*variable.presenceBit % 64);
+        check.imm.i = static_cast<int64_t>(expressionCode.optionalVariableNames.size());
+        expressionCode.optionalVariableNames.push_back(variable.name());
+        emit(check);
+    }
+    using enum PackedVariable::Encoding;
+    if (variable.isWide()) {
+        STORM_LOG_THROW(Arithmetic::IsExact, storm::exceptions::NotSupportedException,
+                        "The value of variable '" << variable.name() << "' (" << variable.bitWidth << " bits"
+                                                  << (variable.encoding == Rational ? ", rational" : "")
+                                                  << ") can only be processed with exact arithmetic (pedantic mode).");
+        Instruction instr{Op::LoadVarWide};
+        instr.a = variable.bitOffset;
+        instr.mask = variable.bitWidth;
+        instr.shift = static_cast<uint8_t>(variable.encoding);
+        instr.imm.i = variable.offset;
+        emit(instr);
+        push(1);
+        return {variable.encoding == Rational ? ValueKind::Real : ValueKind::Int, false};
+    }
+    Instruction instr{variable.straddles ? Op::LoadVarStraddle : Op::LoadVar};
+    instr.a = variable.word;
+    instr.shift = static_cast<uint8_t>(variable.shift);
+    instr.mask = variable.mask;
+    instr.imm.i = variable.offset;
+    if (variable.encoding == SignedInt || variable.encoding == Double || variable.mayExceedInt64) {
+        instr.op = variable.encoding == SignedInt ? Op::LoadVarSigned : (variable.encoding == Double ? Op::LoadVarDouble : Op::LoadVarChecked);
+        instr.offset = static_cast<uint16_t>(variable.bitWidth);
+    }
+    emit(instr);
+    push(1);
+    if (variable.encoding == Bool && variable.bitWidth > 1) {
+        // Normalize to 0 or 1
+        emitPushInt(0);
+        emit(Instruction{Op::NeI});
+        push(-1);
+    }
+    return {variable.encoding == Bool ? ValueKind::Bool : (variable.encoding == Double ? ValueKind::Real : ValueKind::Int), false};
+}
+
+template<typename Arithmetic>
 typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::gen(storm::expressions::BaseExpression const& e) {
     using namespace storm::expressions;
-    uint32_t const start = static_cast<uint32_t>(program.code.size());
+    uint32_t const start = static_cast<uint32_t>(expressionCode.instructions.size());
 
     if (e.isBooleanLiteralExpression()) {
         emitPushInt(e.asBooleanLiteralExpression().getValue() ? 1 : 0);
@@ -783,30 +507,25 @@ typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::
     if (e.isVariableExpression()) {
         auto const& variable = e.asVariableExpression().getVariable();
         if (auto index = layout.getVariableIndex(variable)) {
-            auto const& pv = layout.getVariable(*index);
-            Instr instr{pv.straddles ? Op::LoadVarStraddle : Op::LoadVar};
-            instr.a = pv.word;
-            instr.shift = static_cast<uint8_t>(pv.shift);
-            instr.mask = pv.mask;
-            instr.imm.i = pv.lower;
-            emit(instr);
-            push(1);
-            return {pv.kind == PackedVariable::Kind::Bool ? ValueKind::Bool : ValueKind::Int, false};
+            return genLoad(layout.getVariable(*index));
         }
-        if (auto slot = transientSlots.getSlot(variable)) {
-            Instr instr{Op::LoadTransient};
+        if (auto slot = unpackedVariables.getSlot(variable)) {
+            Instruction instr{Op::LoadUnpacked};
             instr.a = static_cast<uint32_t>(*slot);
             emit(instr);
             push(1);
-            return {transientSlots.getKind(*slot), false};
+            return {unpackedVariables.getKind(*slot), false};
         }
+        auto const& unsupported = layout.getUnsupportedVariables();
+        STORM_LOG_THROW(std::find(unsupported.begin(), unsupported.end(), variable) == unsupported.end(), storm::exceptions::NotSupportedException,
+                        "The value of variable '" << variable.getName() << "' is a string or an interval, which is not supported in expressions.");
         STORM_LOG_THROW(false, storm::exceptions::WrongFormatException,
-                        "The expression refers to '" << variable.getName() << "' which is neither a state variable nor a transient variable (undefined constant?).");
+                        "The expression refers to '" << variable.getName() << "' for which no value is available (undefined constant?).");
     }
     if (e.isUnaryBooleanFunctionExpression()) {
         Result r = gen(*e.asUnaryBooleanFunctionExpression().getOperand());
         STORM_LOG_THROW(r.kind == ValueKind::Bool, storm::exceptions::WrongFormatException, "Negation of non-boolean expression.");
-        emit(Instr{Op::Not});
+        emit(Instruction{Op::Not});
         return foldIfConstant(start, r);
     }
     if (e.isBinaryBooleanFunctionExpression()) {
@@ -817,40 +536,40 @@ typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::
             Result left = gen(*be.getFirstOperand());
             STORM_LOG_THROW(left.kind == ValueKind::Bool, storm::exceptions::WrongFormatException, "Boolean connective with non-boolean operand.");
             if (op == OT::Implies) {
-                emit(Instr{Op::Not});
+                emit(Instruction{Op::Not});
                 left = foldIfConstant(start, left);
             }
             bool const isAnd = (op == OT::And);
             if (left.isConstant) {
                 // Short-circuit at compile time
-                bool const value = program.code.back().imm.i != 0;
+                bool const value = expressionCode.instructions.back().imm.i != 0;
                 if (value != isAnd) {
                     // (false && x) = false and (true || x) = true
                     return {ValueKind::Bool, true};
                 }
                 // (true && x) = x and (false || x) = x
-                program.code.resize(start);
+                expressionCode.instructions.resize(start);
                 depth -= 1;
                 Result right = gen(*be.getSecondOperand());
                 STORM_LOG_THROW(right.kind == ValueKind::Bool, storm::exceptions::WrongFormatException, "Boolean connective with non-boolean operand.");
                 return right;
             }
-            uint32_t const jumpIndex = emit(Instr{isAnd ? Op::JumpIfFalseKeep : Op::JumpIfTrueKeep});
+            uint32_t const jumpIndex = emit(Instruction{isAnd ? Op::JumpIfFalseKeep : Op::JumpIfTrueKeep});
             push(-1);
-            uint32_t const rightStart = static_cast<uint32_t>(program.code.size());
+            uint32_t const rightStart = static_cast<uint32_t>(expressionCode.instructions.size());
             Result right = gen(*be.getSecondOperand());
             STORM_LOG_THROW(right.kind == ValueKind::Bool, storm::exceptions::WrongFormatException, "Boolean connective with non-boolean operand.");
             if (right.isConstant) {
-                bool const value = program.code.back().imm.i != 0;
+                bool const value = expressionCode.instructions.back().imm.i != 0;
                 if (value == isAnd) {
                     // (x && true) = x and (x || false) = x
-                    program.code.resize(rightStart - 1);  // also removes the jump
+                    expressionCode.instructions.resize(rightStart - 1);  // also removes the jump
                     depth -= 1;
                     push(1);
                     return left;
                 }
             }
-            program.code[jumpIndex].a = static_cast<uint32_t>(program.code.size());
+            expressionCode.instructions[jumpIndex].a = static_cast<uint32_t>(expressionCode.instructions.size());
             return {ValueKind::Bool, false};
         }
         Result left = gen(*be.getFirstOperand());
@@ -858,10 +577,10 @@ typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::
         STORM_LOG_THROW(left.kind == ValueKind::Bool && right.kind == ValueKind::Bool, storm::exceptions::WrongFormatException,
                         "Boolean connective with non-boolean operand.");
         if (op == OT::Xor) {
-            emit(Instr{Op::Xor});
+            emit(Instruction{Op::Xor});
         } else {
             STORM_LOG_ASSERT(op == OT::Iff, "Unexpected operator.");
-            emit(Instr{Op::EqI});
+            emit(Instruction{Op::EqI});
         }
         push(-1);
         return foldIfConstant(start, {ValueKind::Bool, left.isConstant && right.isConstant});
@@ -876,19 +595,19 @@ typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::
         STORM_LOG_THROW(isNumeric(r.kind), storm::exceptions::WrongFormatException, "Numerical function with non-numerical operand.");
         switch (ue.getOperatorType()) {
             case OT::Minus:
-                emit(Instr{r.kind == ValueKind::Int ? Op::NegI : Op::NegR});
+                emit(Instruction{r.kind == ValueKind::Int ? Op::NegI : Op::NegR});
                 break;
             case OT::Floor:
             case OT::Ceil:
                 if (r.kind == ValueKind::Real) {
-                    emit(Instr{ue.getOperatorType() == OT::Floor ? Op::Floor : Op::Ceil});
+                    emit(Instruction{ue.getOperatorType() == OT::Floor ? Op::Floor : Op::Ceil});
                     r.kind = ValueKind::Int;
                 }
                 break;
             case OT::Sin:
             case OT::Cos:
                 coerce(r, ValueKind::Real);
-                emit(Instr{ue.getOperatorType() == OT::Sin ? Op::Sin : Op::Cos});
+                emit(Instruction{ue.getOperatorType() == OT::Sin ? Op::Sin : Op::Cos});
                 break;
         }
         return foldIfConstant(start, r);
@@ -908,7 +627,7 @@ typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::
             allConst &= r.isConstant;
         }
         STORM_LOG_THROW(pe.getArity() > 0, storm::exceptions::WrongFormatException, "Predicate without operands.");
-        Instr instr{Op::AtLeastOne};
+        Instruction instr{Op::AtLeastOne};
         using PT = PredicateExpression::PredicateType;
         instr.op = pe.getPredicateType() == PT::AtLeastOneOf ? Op::AtLeastOne : (pe.getPredicateType() == PT::AtMostOneOf ? Op::AtMostOne : Op::ExactlyOne);
         instr.a = static_cast<uint32_t>(pe.getArity());
@@ -924,9 +643,9 @@ typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::
     using namespace storm::expressions;
     using OT = BinaryNumericalFunctionExpression::OperatorType;
     auto const& be = e.asBinaryNumericalFunctionExpression();
-    uint32_t const start = static_cast<uint32_t>(program.code.size());
+    uint32_t const start = static_cast<uint32_t>(expressionCode.instructions.size());
     Result left = gen(*be.getFirstOperand());
-    uint32_t const rightStart = static_cast<uint32_t>(program.code.size());
+    uint32_t const rightStart = static_cast<uint32_t>(expressionCode.instructions.size());
     Result right = gen(*be.getSecondOperand());
     STORM_LOG_THROW(isNumeric(left.kind) && isNumeric(right.kind), storm::exceptions::WrongFormatException,
                     "Numerical function with non-numerical operand in " << e << ".");
@@ -938,11 +657,11 @@ typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::
     bool const useInt = !forceReal && left.kind == ValueKind::Int && right.kind == ValueKind::Int;
     if (!useInt) {
         if (right.kind == ValueKind::Int) {
-            emit(Instr{Op::IntToReal});
+            emit(Instruction{Op::IntToReal});
             right.kind = ValueKind::Real;
         }
         if (left.kind == ValueKind::Int) {
-            emit(Instr{Op::IntToRealSecond});
+            emit(Instruction{Op::IntToRealSecond});
             left.kind = ValueKind::Real;
         }
     }
@@ -991,7 +710,7 @@ typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::
         default:
             STORM_LOG_THROW(false, storm::exceptions::NotSupportedException, "Unsupported operator in " << e << ".");
     }
-    emit(Instr{instrOp});
+    emit(Instruction{instrOp});
     push(-1);
     return foldIfConstant(start, {resultKind, isConst});
 }
@@ -1030,15 +749,15 @@ std::optional<typename ExpressionCompiler<Arithmetic>::Result> ExpressionCompile
         return std::nullopt;
     }
     auto const& pv = layout.getVariable(*index);
-    if (pv.straddles || pv.bitWidth >= 63 || pv.kind == PackedVariable::Kind::Bool) {
+    if (pv.encoding != PackedVariable::Encoding::UnsignedInt || pv.presenceBit || pv.straddles || pv.bitWidth >= 63) {
         return std::nullopt;
     }
     int64_t const constant = second->asIntegerLiteralExpression().getValue();
     int64_t shifted;
-    if (__builtin_sub_overflow(constant, pv.lower, &shifted)) {
+    if (__builtin_sub_overflow(constant, pv.offset, &shifted)) {
         return std::nullopt;
     }
-    Instr instr{Op::VarEqConst};
+    Instruction instr{Op::VarEqConst};
     switch (rel) {
         case RelationType::Equal:
             instr.op = Op::VarEqConst;
@@ -1075,7 +794,7 @@ typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::
         return *fused;
     }
     auto const& re = e.asBinaryRelationExpression();
-    uint32_t const start = static_cast<uint32_t>(program.code.size());
+    uint32_t const start = static_cast<uint32_t>(expressionCode.instructions.size());
     Result left = gen(*re.getFirstOperand());
     Result right = gen(*re.getSecondOperand());
     bool const isConst = left.isConstant && right.isConstant;
@@ -1089,10 +808,10 @@ typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::
         useInt = left.kind == ValueKind::Int && right.kind == ValueKind::Int;
         if (!useInt) {
             if (right.kind == ValueKind::Int) {
-                emit(Instr{Op::IntToReal});
+                emit(Instruction{Op::IntToReal});
             }
             if (left.kind == ValueKind::Int) {
-                emit(Instr{Op::IntToRealSecond});
+                emit(Instruction{Op::IntToRealSecond});
             }
         }
     }
@@ -1117,7 +836,7 @@ typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::
             op = useInt ? Op::GeI : Op::GeR;
             break;
     }
-    emit(Instr{op});
+    emit(Instruction{op});
     push(-1);
     return foldIfConstant(start, {ValueKind::Bool, isConst});
 }
@@ -1150,19 +869,19 @@ std::optional<typename ExpressionCompiler<Arithmetic>::Result> ExpressionCompile
         !eq.isSyntacticallyEqual(Expression(el.getSecondOperand()), B)) {
         return std::nullopt;
     }
-    uint32_t const start = static_cast<uint32_t>(program.code.size());
+    uint32_t const start = static_cast<uint32_t>(expressionCode.instructions.size());
     Result left = gen(A.getBaseExpression());
     Result right = gen(B.getBaseExpression());
     bool const useInt = left.kind == ValueKind::Int && right.kind == ValueKind::Int;
     if (!useInt) {
         if (right.kind == ValueKind::Int) {
-            emit(Instr{Op::IntToReal});
+            emit(Instruction{Op::IntToReal});
         }
         if (left.kind == ValueKind::Int) {
-            emit(Instr{Op::IntToRealSecond});
+            emit(Instruction{Op::IntToRealSecond});
         }
     }
-    emit(Instr{useInt ? Op::EModI : Op::EModR});
+    emit(Instruction{useInt ? Op::EModI : Op::EModR});
     push(-1);
     return foldIfConstant(start, {useInt ? ValueKind::Int : ValueKind::Real, left.isConstant && right.isConstant});
 }
@@ -1173,25 +892,25 @@ typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::
         return *emod;
     }
     auto const& ite = e.asIfThenElseExpression();
-    uint32_t const start = static_cast<uint32_t>(program.code.size());
+    uint32_t const start = static_cast<uint32_t>(expressionCode.instructions.size());
     Result cond = gen(*ite.getCondition());
     STORM_LOG_THROW(cond.kind == ValueKind::Bool, storm::exceptions::WrongFormatException, "Non-boolean condition in " << e << ".");
     if (cond.isConstant) {
-        bool const value = program.code.back().imm.i != 0;
-        program.code.resize(start);
+        bool const value = expressionCode.instructions.back().imm.i != 0;
+        expressionCode.instructions.resize(start);
         depth -= 1;
         // Note: if the branches have different kinds, the result kind should be the more general one. We approximate this by converting int to real only
         // if the other branch is real (which requires generating it), so we just generate the chosen branch here.
         return gen(value ? *ite.getThenExpression() : *ite.getElseExpression());
     }
-    uint32_t const jumpToElse = emit(Instr{Op::JumpIfFalsePop});
+    uint32_t const jumpToElse = emit(Instruction{Op::JumpIfFalsePop});
     push(-1);
     int64_t const depthBefore = depth;
     Result thenResult = gen(*ite.getThenExpression());
-    uint32_t const thenNop = emit(Instr{Op::Nop});
-    uint32_t const jumpToEnd = emit(Instr{Op::Jump});
+    uint32_t const thenNop = emit(Instruction{Op::Nop});
+    uint32_t const jumpToEnd = emit(Instruction{Op::Jump});
     depth = depthBefore;
-    program.code[jumpToElse].a = static_cast<uint32_t>(program.code.size());
+    expressionCode.instructions[jumpToElse].a = static_cast<uint32_t>(expressionCode.instructions.size());
     Result elseResult = gen(*ite.getElseExpression());
     ValueKind kind = thenResult.kind;
     if (thenResult.kind != elseResult.kind) {
@@ -1199,16 +918,16 @@ typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::
                         "Branches of " << e << " have incompatible types.");
         kind = ValueKind::Real;
         if (thenResult.kind == ValueKind::Int) {
-            program.code[thenNop].op = Op::IntToReal;
+            expressionCode.instructions[thenNop].op = Op::IntToReal;
         } else {
-            emit(Instr{Op::IntToReal});
+            emit(Instruction{Op::IntToReal});
         }
     }
-    program.code[jumpToEnd].a = static_cast<uint32_t>(program.code.size());
+    expressionCode.instructions[jumpToEnd].a = static_cast<uint32_t>(expressionCode.instructions.size());
     return {kind, false};
 }
 
 template class ExpressionCompiler<DefaultArithmetic>;
 template class ExpressionCompiler<ExactArithmetic>;
 
-}  // namespace storm::builder::janisparse
+}  // namespace storm::storage::sparse::compiledexpressions

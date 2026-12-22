@@ -40,14 +40,15 @@ const std::string noSimplifyOptionName = "no-simplify";
 const std::string bitsForUnboundedVariablesOptionName = "int-bits";
 const std::string performLocationElimination = "location-elimination";
 const std::string explorationStateLimitOptionName = "state-limit";
-const std::string janiBuilderOptionName = "jani-builder";
-const std::string janiBuilderThreadsOptionName = "jani-builder-threads";
-const std::string janiBuilderStorageOptionName = "jani-builder-storage";
-const std::string janiBuilderCanonicalOptionName = "jani-builder-canonical";
-const std::string janiBuilderGenericStateSizeOptionName = "jani-builder-generic-states";
-const std::string janiBuilderStatisticsOptionName = "jani-builder-stats";
-const std::string janiBuilderCommitOptionName = "jani-builder-commit";
-const std::string janiBuilderNoExactTagsOptionName = "jani-builder-no-exact-tags";
+const std::string sparseBuilderOptionName = "sparse-builder";
+const std::string pedanticOptionName = "pedantic";
+const std::string sparseBuilderThreadsOptionName = "sparse-builder-threads";
+const std::string sparseBuilderStorageOptionName = "sparse-builder-storage";
+const std::string sparseBuilderCanonicalOptionName = "sparse-builder-canonical";
+const std::string sparseBuilderGenericStateSizeOptionName = "sparse-builder-generic-states";
+const std::string sparseBuilderStatisticsOptionName = "sparse-builder-stats";
+const std::string sparseBuilderCommitOptionName = "sparse-builder-commit";
+const std::string sparseBuilderNoExactTagsOptionName = "sparse-builder-no-exact-tags";
 
 BuildSettings::BuildSettings() : ModuleSettings(moduleName) {
     this->addOption(storm::settings::OptionBuilder(moduleName, prismCompatibilityOptionName, false,
@@ -135,85 +136,95 @@ BuildSettings::BuildSettings() : ModuleSettings(moduleName) {
                         .addArgument(storm::settings::ArgumentBuilder::createUnsignedIntegerArgument("number", "states to explore before stopping.").build())
                         .build());
 
-    std::vector<std::string> janiBuilders = {"legacy", "new"};
-    this->addOption(storm::settings::OptionBuilder(moduleName, janiBuilderOptionName, false, "Selects the builder that is used to build sparse models from JANI.")
+    std::vector<std::string> sparseBuilders = {"legacy", "new"};
+    this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderOptionName, false,
+                                                   "Selects the builder that is used to build sparse models from JANI and PRISM.")
                         .setIsAdvanced()
                         .addArgument(storm::settings::ArgumentBuilder::createStringArgument("name", "The name of the builder.")
-                                         .addValidatorString(ArgumentValidatorFactory::createMultipleChoiceValidator(janiBuilders))
+                                         .addValidatorString(ArgumentValidatorFactory::createMultipleChoiceValidator(sparseBuilders))
                                          .setDefaultValueString("legacy")
                                          .build())
                         .build());
-    this->addOption(storm::settings::OptionBuilder(moduleName, janiBuilderThreadsOptionName, false,
-                                                   "Sets the number of threads used by the new JANI builder (0 = number of hardware threads).")
+    this->addOption(storm::settings::OptionBuilder(moduleName, pedanticOptionName, false,
+                                                   "If set, integers and rational numbers of arbitrary precision are used while building sparse models from JANI "
+                                                   "and PRISM. This uses the new sparse model builder. The precision of the subsequent analysis is not affected.")
+                        .setIsAdvanced()
+                        .build());
+    this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderThreadsOptionName, false,
+                                                   "Sets the number of threads used by the new sparse model builder (0 = number of hardware threads).")
                         .setIsAdvanced()
                         .addArgument(storm::settings::ArgumentBuilder::createUnsignedIntegerArgument("number", "The number of threads.")
                                          .setDefaultValueUnsignedInteger(1)
                                          .build())
                         .build());
     std::vector<std::string> storages = {"auto", "sequential", "sharded", "lockfree"};
-    this->addOption(storm::settings::OptionBuilder(moduleName, janiBuilderStorageOptionName, false, "Sets the state storage used by the new JANI builder.")
+    this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderStorageOptionName, false, "Sets the state storage used by the new sparse model builder.")
                         .setIsAdvanced()
                         .addArgument(storm::settings::ArgumentBuilder::createStringArgument("name", "The name of the storage.")
                                          .addValidatorString(ArgumentValidatorFactory::createMultipleChoiceValidator(storages))
                                          .setDefaultValueString("auto")
                                          .build())
                         .build());
-    this->addOption(storm::settings::OptionBuilder(moduleName, janiBuilderCanonicalOptionName, false,
-                                                   "If set, the new JANI builder numbers states canonically (independent of thread scheduling).")
+    this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderCanonicalOptionName, false,
+                                                   "If set, the new sparse model builder numbers states canonically (independent of thread scheduling).")
                         .setIsAdvanced()
                         .build());
-    this->addOption(storm::settings::OptionBuilder(moduleName, janiBuilderGenericStateSizeOptionName, false,
-                                                   "If set, the new JANI builder does not use specialized code for small states.")
+    this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderGenericStateSizeOptionName, false,
+                                                   "If set, the new sparse model builder does not use specialized code for small states.")
                         .setIsAdvanced()
                         .build());
-    this->addOption(storm::settings::OptionBuilder(moduleName, janiBuilderStatisticsOptionName, false, "If set, the new JANI builder prints statistics.")
+    this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderStatisticsOptionName, false, "If set, the new sparse model builder prints statistics.")
                         .setIsAdvanced()
                         .build());
     std::vector<std::string> commitModes = {"online", "end"};
-    this->addOption(storm::settings::OptionBuilder(moduleName, janiBuilderCommitOptionName, false,
-                                                   "Sets when the new JANI builder appends the results of parallel workers to the transition matrix.")
+    this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderCommitOptionName, false,
+                                                   "Sets when the new sparse model builder appends the results of parallel workers to the transition matrix.")
                         .setIsAdvanced()
                         .addArgument(storm::settings::ArgumentBuilder::createStringArgument("mode", "The commit mode.")
                                          .addValidatorString(ArgumentValidatorFactory::createMultipleChoiceValidator(commitModes))
                                          .setDefaultValueString("online")
                                          .build())
                         .build());
-    this->addOption(storm::settings::OptionBuilder(moduleName, janiBuilderNoExactTagsOptionName, false,
-                                                   "If set, the new JANI builder does not store small states directly in the hash table.")
+    this->addOption(storm::settings::OptionBuilder(moduleName, sparseBuilderNoExactTagsOptionName, false,
+                                                   "If set, the new sparse model builder does not store small states directly in the hash table.")
                         .setIsAdvanced()
                         .build());
 }
 
-bool BuildSettings::isNewJaniBuilderSet() const {
-    return this->getOption(janiBuilderOptionName).getArgumentByName("name").getValueAsString() == "new";
+bool BuildSettings::isNewSparseBuilderSet() const {
+    return this->getOption(sparseBuilderOptionName).getArgumentByName("name").getValueAsString() == "new" || isPedanticSet();
 }
 
-uint64_t BuildSettings::getJaniBuilderThreads() const {
-    return this->getOption(janiBuilderThreadsOptionName).getArgumentByName("number").getValueAsUnsignedInteger();
+bool BuildSettings::isPedanticSet() const {
+    return this->getOption(pedanticOptionName).getHasOptionBeenSet();
 }
 
-std::string BuildSettings::getJaniBuilderStorage() const {
-    return this->getOption(janiBuilderStorageOptionName).getArgumentByName("name").getValueAsString();
+uint64_t BuildSettings::getSparseBuilderThreads() const {
+    return this->getOption(sparseBuilderThreadsOptionName).getArgumentByName("number").getValueAsUnsignedInteger();
 }
 
-bool BuildSettings::isJaniBuilderCanonicalOrderSet() const {
-    return this->getOption(janiBuilderCanonicalOptionName).getHasOptionBeenSet();
+std::string BuildSettings::getSparseBuilderStorage() const {
+    return this->getOption(sparseBuilderStorageOptionName).getArgumentByName("name").getValueAsString();
 }
 
-bool BuildSettings::isJaniBuilderGenericStateSizeSet() const {
-    return this->getOption(janiBuilderGenericStateSizeOptionName).getHasOptionBeenSet();
+bool BuildSettings::isSparseBuilderCanonicalOrderSet() const {
+    return this->getOption(sparseBuilderCanonicalOptionName).getHasOptionBeenSet();
 }
 
-std::string BuildSettings::getJaniBuilderCommitMode() const {
-    return this->getOption(janiBuilderCommitOptionName).getArgumentByName("mode").getValueAsString();
+bool BuildSettings::isSparseBuilderGenericStateSizeSet() const {
+    return this->getOption(sparseBuilderGenericStateSizeOptionName).getHasOptionBeenSet();
 }
 
-bool BuildSettings::isJaniBuilderNoExactTagsSet() const {
-    return this->getOption(janiBuilderNoExactTagsOptionName).getHasOptionBeenSet();
+std::string BuildSettings::getSparseBuilderCommitMode() const {
+    return this->getOption(sparseBuilderCommitOptionName).getArgumentByName("mode").getValueAsString();
 }
 
-bool BuildSettings::isJaniBuilderStatisticsSet() const {
-    return this->getOption(janiBuilderStatisticsOptionName).getHasOptionBeenSet();
+bool BuildSettings::isSparseBuilderNoExactTagsSet() const {
+    return this->getOption(sparseBuilderNoExactTagsOptionName).getHasOptionBeenSet();
+}
+
+bool BuildSettings::isSparseBuilderStatisticsSet() const {
+    return this->getOption(sparseBuilderStatisticsOptionName).getHasOptionBeenSet();
 }
 
 bool BuildSettings::isExplorationOrderSet() const {

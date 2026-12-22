@@ -3,8 +3,8 @@
 #include "storm/adapters/RationalNumberAdapter.h"
 #include "storm/exceptions/InvalidArgumentException.h"
 #include "storm/exceptions/NotSupportedException.h"
-#include "storm/expressions/ExpressionEvaluator.h"
 #include "storm/expressions/ExpressionManager.h"
+#include "storm/storage/valuations/ExpressionEvaluation.h"
 #include "storm/storage/valuations/ValuationDescriptionBuilder.h"
 #include "storm/storage/valuations/ValuationsStorage.h"
 #include "storm/utility/constants.h"
@@ -52,28 +52,21 @@ Valuations ValuationTransformer::build(bool extend) {
     }();
     result.resize(oldValuations.getNumberOfEntities());
 
-    storm::expressions::ExpressionEvaluator<storm::RationalNumber> evaluator(oldValuations.getManager());
-    for (uint64_t entity = 0; entity < oldValuations.getNumberOfEntities(); ++entity) {
-        if (extend) {
-            // If requested, we copy variables into the new valuations
-            oldValuations.getStorage().readCallback(entity, [&result](auto const e, auto const& var, auto const& value) { result.writeValue(e, var, value); });
-        }
+    if (extend) {
+        // If requested, we copy variables into the new valuations
+        oldValuations.getStorage().readCallback([&result](auto const e, auto const& var, auto const& value) { result.writeValue(e, var, value); });
+    }
 
-        // Setup the expression evaluator
-        oldValuations.setValuesInEvaluator(entity, evaluator);
-        // Evaluate expressions and write results into the new valuations
-        for (uint64_t i = 0; i < variables.size(); ++i) {
-            auto const& var = variables[i];
-            auto const& expr = expressions[i];
+    auto const values = evaluateExpressions(oldValuations.getStorage(), expressions, ExpressionArithmetic::Exact);
+    for (uint64_t i = 0; i < variables.size(); ++i) {
+        auto const& var = variables[i];
+        for (uint64_t entity = 0; entity < oldValuations.getNumberOfEntities(); ++entity) {
             if (var.hasBooleanType()) {
-                result.writeValue(entity, var, evaluator.asBool(expr));
+                result.writeValue(entity, var, values[i].get<bool>().get(entity));
             } else if (var.hasIntegerType()) {
-                result.writeValue(entity, var, evaluator.asInt(expr));
-            } else if (var.hasRationalType()) {
-                result.writeValue(entity, var, evaluator.asRational(expr));
+                result.writeValue(entity, var, values[i].get<int64_t>()[entity]);
             } else {
-                STORM_LOG_THROW(false, storm::exceptions::InvalidArgumentException,
-                                "Variable " << var.getName() << " has unsupported type " << var.getType() << ".");
+                result.writeValue(entity, var, values[i].get<storm::RationalNumber>()[entity]);
             }
         }
     }
