@@ -1,6 +1,10 @@
 #include "storm-config.h"
 #include "test/storm_gtest.h"
 
+#include <functional>
+#include <memory>
+#include <optional>
+
 #include "storm-parsers/api/model_descriptions.h"
 #include "storm-parsers/api/properties.h"
 #include "storm-parsers/parser/PrismParser.h"
@@ -1068,14 +1072,15 @@ endmodule
 }
 
 /// Compares the legacy builder with the new one for value types that are not just numbers.
+/// If given, the legacy builder gets the (equivalent) legacyModel instead.
 template<typename ValueType>
 void compareBuildersGeneralValueType(std::function<storm::languages::SymbolicModelDescription()> const& getModel, std::string const& name,
-                                     bool buildStateValuations = true) {
+                                     bool buildStateValuations = true, std::optional<storm::languages::SymbolicModelDescription> const& legacyModel = {}) {
     SCOPED_TRACE(name);
     auto options = fullOptions();
     options.setBuildStateValuations(buildStateValuations);
     std::shared_ptr<storm::models::sparse::Model<ValueType>> legacy;
-    auto const model = getModel();
+    auto const model = legacyModel ? *legacyModel : getModel();
     if (model.isPrismProgram()) {
         legacy = buildLegacy<ValueType>(model.asPrismProgram(), options);
     } else if constexpr (std::is_same_v<ValueType, storm::RationalFunction>) {
@@ -1112,8 +1117,9 @@ TEST_F(SparseModelBuilderTest, ParametricModels) {
         // Constants that are not parameters
         std::string const constants = file == "pdtmc/zeroconf4.pm" ? "n=4" : "";
         compareBuildersGeneralValueType<storm::RationalFunction>([&file, &constants]() { return getProgram(file, constants); }, file);
+        // The legacy builder does not support JANI models with parametric rewards. Hence, it gets the PRISM program, which has fewer variables.
         compareBuildersGeneralValueType<storm::RationalFunction>([&file, &constants]() { return getJaniModelFromPrism(file, constants); }, file + " (JANI)",
-                                                                 false);  // The legacy builder does not support state valuations here
+                                                                 false, getProgram(file, constants));
     }
     compareBuildersGeneralValueType<storm::RationalFunction>([]() { return getJaniModel("pdtmc/die_array_nested.jani"); }, "die_array_nested", false);
 }
