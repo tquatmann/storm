@@ -10,6 +10,7 @@
 #include "storm/adapters/RationalNumberAdapter.h"
 #include "storm/exceptions/WrongFormatException.h"
 #include "storm/utility/constants.h"
+#include "storm/utility/int128.h"
 #include "storm/utility/macros.h"
 
 namespace storm::storage::sparse::compiledexpressions {
@@ -454,7 +455,6 @@ inline int64_t ceilToInt(double d) {
     return realToIntExact(std::ceil(d));
 }
 
-using Int128 = __int128;
 /// Reads the bits of the variable that is loaded by the given instruction
 inline uint64_t readBits(Instruction const& instruction, uint64_t const* words) {
     uint64_t result = words[instruction.a] >> instruction.shift;
@@ -467,7 +467,7 @@ inline int64_t readSignedBits(Instruction const& instruction, uint64_t const* wo
     uint32_t const unusedBits = 64 - instruction.offset;
     return static_cast<int64_t>(readBits(instruction, words) << unusedBits) >> unusedBits;
 }
-inline int64_t toInt64Checked(Int128 value) {
+inline int64_t toInt64Checked(storm::int128_t value) {
     if (value < std::numeric_limits<int64_t>::min() || value > std::numeric_limits<int64_t>::max()) {
         throwExceedsInt64();
     }
@@ -475,6 +475,11 @@ inline int64_t toInt64Checked(Int128 value) {
 }
 }  // namespace detail
 
+#if STORM_COMPILED_EXPRESSIONS_THREADED_DISPATCH
+// Taking the address of a label and jumping to it is a (widely supported) extension of the C++ standard.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
 template<>
 inline void CompiledExpressionEvaluator<DefaultArithmetic>::run(uint32_t start, EvaluationContext<DefaultArithmetic> const& ctx) {
     Instruction const* const code = expressionCode->instructions.data();
@@ -603,10 +608,10 @@ inline void CompiledExpressionEvaluator<DefaultArithmetic>::run(uint32_t start, 
     *(++sp) = ctx.unpackedValues[pc->a];
     EXECUTE_NEXT;
     INSTRUCTION(LoadVarChecked)
-    (++sp)->i = detail::toInt64Checked(static_cast<detail::Int128>(detail::readBits(*pc, words)) + pc->imm.i);
+    (++sp)->i = detail::toInt64Checked(static_cast<storm::int128_t>(detail::readBits(*pc, words)) + pc->imm.i);
     EXECUTE_NEXT;
     INSTRUCTION(LoadVarSigned)
-    (++sp)->i = detail::toInt64Checked(static_cast<detail::Int128>(detail::readSignedBits(*pc, words)) + pc->imm.i);
+    (++sp)->i = detail::toInt64Checked(static_cast<storm::int128_t>(detail::readSignedBits(*pc, words)) + pc->imm.i);
     EXECUTE_NEXT;
     INSTRUCTION(LoadVarDouble)
     (++sp)->d = std::bit_cast<double>(detail::readBits(*pc, words));
@@ -992,6 +997,9 @@ inline void CompiledExpressionEvaluator<DefaultArithmetic>::run(uint32_t start, 
     return;
     DISPATCH_END
 }
+#if STORM_COMPILED_EXPRESSIONS_THREADED_DISPATCH
+#pragma GCC diagnostic pop
+#endif
 
 #undef INSTRUCTION
 #undef EXECUTE_CURRENT

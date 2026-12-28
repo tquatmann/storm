@@ -13,10 +13,10 @@
 #include "storm/expressions/ExpressionEvaluator.h"
 #include "storm/expressions/ExpressionManager.h"
 #include "storm/generator/PrismNextStateGenerator.h"
+#include "storm/io/umb/export/SparseModelToUmb.h"
+#include "storm/io/umb/export/UmbExport.h"
 #include "storm/languages/umb/UmbModel.h"
 #include "storm/models/sparse/StandardRewardModel.h"
-#include "storm/io/umb/export/UmbExport.h"
-#include "storm/io/umb/export/SparseModelToUmb.h"
 #include "storm/storage/valuations/ExpressionEvaluation.h"
 #include "storm/storage/valuations/ValuationDescriptionBuilder.h"
 #include "storm/storage/valuations/ValuationTransformer.h"
@@ -38,7 +38,7 @@ ValuationClassDescription::Variable variable(std::string const& name, storm::umb
 /// Expects that the expression evaluates to the given values (in both arithmetics) where expected maps an entity to the value.
 template<typename F>
 void expectInts(ValuationsStorage const& storage, storm::expressions::Expression const& expression, F const& expected) {
-    for (auto arithmetic : {ExpressionArithmetic::Default, ExpressionArithmetic::Exact}) {
+    for (ExpressionArithmetic const arithmetic : {ExpressionArithmetic::Default, ExpressionArithmetic::Exact}) {
         auto const result = evaluateExpression(storage, expression, arithmetic);
         ASSERT_TRUE(result.isType<int64_t>()) << expression;
         ASSERT_EQ(storage.size(), result.size());
@@ -73,7 +73,9 @@ TEST(ExpressionEvaluationTest, AllVariableTypes) {
         return e == 0 ? std::numeric_limits<int64_t>::min() : (e == 1 ? std::numeric_limits<int64_t>::max() : (static_cast<int64_t>(e) - 75) * 123456789012ll);
     };
     auto dValue = [](uint64_t e) { return (static_cast<double>(e) - 50.0) / 8.0; };
-    auto rValue = [](uint64_t e) -> storm::RationalNumber { return storm::RationalNumber(static_cast<long>(e) - 70) / storm::RationalNumber(static_cast<long>(e % 7 + 1)); };
+    auto rValue = [](uint64_t e) -> storm::RationalNumber {
+        return storm::RationalNumber(static_cast<long>(e) - 70) / storm::RationalNumber(static_cast<long>(e % 7 + 1));
+    };
     storage.resize(n);
     for (uint64_t e = 0; e < n; ++e) {
         storage.writeValue<bool>(e, b, e % 3 == 0);

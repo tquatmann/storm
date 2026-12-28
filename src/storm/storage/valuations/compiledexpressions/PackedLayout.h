@@ -33,18 +33,18 @@ struct PackedVariable {
 
     storm::expressions::Variable variable;
     Encoding encoding{Encoding::Bool};
-    int64_t offset{0};  // only for integer encodings
-    int64_t lower{0};   // smallest value (integer encodings) that is allowed (if declared) or representable
-    int64_t upper{0};   // largest value (integer encodings) that is allowed (if declared) or representable. Capped at the largest 64-bit integer.
-    bool mayExceedInt64{false};           // true if there are stored bits that represent an integer which does not fit into int64_t
+    int64_t offset{0};           // only for integer encodings
+    int64_t lower{0};            // smallest value (integer encodings) that is allowed (if declared) or representable
+    int64_t upper{0};            // largest value (integer encodings) that is allowed (if declared) or representable. Capped at the largest 64-bit integer.
+    bool mayExceedInt64{false};  // true if there are stored bits that represent an integer which does not fit into int64_t
     std::optional<uint32_t> presenceBit;  // only for optional variables: position of the bit that tells whether the variable has a value
 
     uint32_t bitOffset{0};
     uint32_t bitWidth{0};
     // Derived data for fast access
-    uint32_t word{0};   // index of the 64-bit word holding the least significant bit
-    uint32_t shift{0};  // bit position within that word
-    uint64_t mask{0};   // (1 << bitWidth) - 1
+    uint32_t word{0};       // index of the 64-bit word holding the least significant bit
+    uint32_t shift{0};      // bit position within that word
+    uint64_t mask{0};       // (1 << bitWidth) - 1
     bool straddles{false};  // true if the variable spans two 64-bit words
 
     std::string const& name() const {

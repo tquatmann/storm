@@ -888,7 +888,7 @@ typename ExpressionCompiler<Arithmetic>::Result ExpressionCompiler<Arithmetic>::
             }
         }
     }
-    Op op;
+    Op op{Op::Nop};
     switch (rel) {
         case RelationType::Equal:
             op = useInt ? Op::EqI : Op::EqR;

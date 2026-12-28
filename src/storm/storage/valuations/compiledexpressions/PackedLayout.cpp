@@ -5,22 +5,20 @@
 #include <sstream>
 
 #include "storm/expressions/ExpressionManager.h"
+#include "storm/utility/int128.h"
 #include "storm/utility/macros.h"
 
 namespace storm::storage::sparse::compiledexpressions {
 
 namespace {
-using Int128 = __int128;
-
-int64_t clampToInt64(Int128 value) {
-    return static_cast<int64_t>(
-        std::clamp<Int128>(value, std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()));
+int64_t clampToInt64(storm::int128_t value) {
+    return static_cast<int64_t>(std::clamp<storm::int128_t>(value, std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()));
 }
 
 /// Sets the encoding of the variable. Returns false if variables of this type are not supported.
 bool setEncoding(ValuationClassDescription::Variable const& description, PackedVariable& result) {
     result.offset = description.offset.value_or(0);
-    Int128 smallest, largest;  // representable values
+    storm::int128_t smallest, largest;  // representable values
     using enum storm::umb::Type;
     switch (static_cast<storm::umb::Type>(description.type.type)) {
         case Bool:
@@ -47,7 +45,7 @@ bool setEncoding(ValuationClassDescription::Variable const& description, PackedV
             }
             result.encoding = PackedVariable::Encoding::UnsignedInt;
             smallest = result.offset;
-            largest = static_cast<Int128>(result.mask) + result.offset;
+            largest = static_cast<storm::int128_t>(result.mask) + result.offset;
             break;
         case Int:
             if (result.bitWidth > 64) {
@@ -55,8 +53,8 @@ bool setEncoding(ValuationClassDescription::Variable const& description, PackedV
                 return true;
             }
             result.encoding = PackedVariable::Encoding::SignedInt;
-            smallest = -(static_cast<Int128>(1) << (result.bitWidth - 1)) + result.offset;
-            largest = (static_cast<Int128>(1) << (result.bitWidth - 1)) - 1 + result.offset;
+            smallest = -(static_cast<storm::int128_t>(1) << (result.bitWidth - 1)) + result.offset;
+            largest = (static_cast<storm::int128_t>(1) << (result.bitWidth - 1)) - 1 + result.offset;
             break;
         default:
             return false;
