@@ -15,13 +15,13 @@ namespace simulator {
 template<typename ValueType>
 DiscreteTimePrismProgramSimulator<ValueType>::DiscreteTimePrismProgramSimulator(storm::prism::Program const& program,
                                                                                 storm::builder::BuilderOptions const& options)
-    : program(program),
-      stateGenerator(storm::languages::SymbolicModelDescription(program), options),
-      variableInformation(program, options.getReservedBitsForUnboundedVariables(), options.isAddOutOfBoundsStateSet()),
+    : program(program.substituteConstantsFormulas()),
+      stateGenerator(storm::languages::SymbolicModelDescription(this->program), options),
+      variableInformation(this->program, options.getReservedBitsForUnboundedVariables(), options.isAddOutOfBoundsStateSet()),
       rewardNames(stateGenerator.getRewardModelNames()),
       zeroRewards(rewardNames.size(), storm::utility::zero<ValueType>()),
       lastActionRewards(zeroRewards) {
-    for (auto const& label : program.getLabels()) {
+    for (auto const& label : this->program.getLabels()) {
         labelPredicates.push_back(stateGenerator.addPredicate(label.getStatePredicateExpression()));
     }
     // Current state needs to be overwritten to actual initial state.

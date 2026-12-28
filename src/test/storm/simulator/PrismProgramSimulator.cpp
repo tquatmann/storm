@@ -53,3 +53,36 @@ TEST(PrismProgramSimulatorTest, KnuthYaoDieTest) {
     EXPECT_TRUE(std::count(labels.begin(), labels.end(), "done") == 1);
     EXPECT_TRUE(std::count(labels.begin(), labels.end(), "five") == 1);
 }
+
+TEST(PrismProgramSimulatorTest, Constants) {
+    // Constants and formulas appear in the bounds of variables, commands, labels, and rewards. They are not substituted beforehand.
+    std::string const input = R"(mdp
+const int N = 2;
+formula done = x=N;
+module m
+  x : [0..N] init 0;
+  [a] !done -> 1 : (x'=x+1);
+  [] done -> true;
+endmodule
+rewards "r"
+  [a] true : N;
+endrewards
+label "end" = done;
+label "start" = x=N-2;
+)";
+    storm::builder::BuilderOptions options;
+    options.setBuildAllRewardModels();
+    auto const program = storm::parser::PrismParser::parseFromString(input, "test");
+    storm::simulator::DiscreteTimePrismProgramSimulator<double> sim(program, options);
+    using Labels = std::vector<std::string>;
+    EXPECT_EQ(Labels({"start"}), sim.getCurrentStateLabelling());
+    auto const initialState = sim.getCurrentState();
+    sim.step(0);
+    EXPECT_EQ(std::vector<double>({2.0}), sim.getLastRewards());
+    EXPECT_EQ(Labels(), sim.getCurrentStateLabelling());
+    sim.step(0);
+    EXPECT_EQ(Labels({"end"}), sim.getCurrentStateLabelling());
+    EXPECT_TRUE(sim.isSinkState());
+    sim.resetToState(initialState);
+    EXPECT_EQ(Labels({"start"}), sim.getCurrentStateLabelling());
+}

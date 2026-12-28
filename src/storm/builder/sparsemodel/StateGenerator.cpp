@@ -1,5 +1,7 @@
 #include "storm/builder/sparsemodel/StateGenerator.h"
 
+#include <map>
+
 #include "storm/adapters/JsonAdapter.h"
 #include "storm/builder/sparsemodel/CompiledJaniModel.h"
 #include "storm/builder/sparsemodel/CompiledPrismModel.h"
@@ -14,6 +16,7 @@ namespace storm::builder::sparsemodel {
 struct StateGenerator::Implementation {
     using Arithmetic = DefaultArithmetic;
     using Model = CompiledModel<Arithmetic>;
+    using Substitution = std::map<storm::expressions::Variable, storm::expressions::Expression>;
 
     struct Predicate {
         ExpressionCode<Arithmetic> code;
@@ -21,8 +24,9 @@ struct StateGenerator::Implementation {
         std::unique_ptr<CompiledExpressionEvaluator<Arithmetic>> evaluator;
     };
 
-    explicit Implementation(std::unique_ptr<Model>&& compiledModel, bool addChoiceLabels)
+    Implementation(std::unique_ptr<Model>&& compiledModel, Substitution&& constantsSubstitution, bool addChoiceLabels)
         : model(std::move(compiledModel)),
+          constantsSubstitution(std::move(constantsSubstitution)),
           expander(*model),
           evaluator(model->expressionCode),
           defaultTransients(*model),
@@ -32,6 +36,7 @@ struct StateGenerator::Implementation {
     }
 
     std::unique_ptr<Model> const model;
+    Substitution const constantsSubstitution;  // maps the constants (and formulas) of the model to their definition
     StateExpander<Arithmetic, double, 0> expander;
     CompiledExpressionEvaluator<Arithmetic> evaluator;
     TransientValues<Arithmetic, double> const defaultTransients;
@@ -55,7 +60,10 @@ std::unique_ptr<CompiledModel<DefaultArithmetic>> compile(storm::languages::Symb
 }  // namespace
 
 StateGenerator::StateGenerator(storm::languages::SymbolicModelDescription const& model, storm::builder::BuilderOptions const& options)
-    : implementation(std::make_unique<Implementation>(compile(model, options), options.isBuildChoiceLabelsSet())) {
+    : implementation(std::make_unique<Implementation>(
+          compile(model, options),
+          model.isJaniModel() ? model.asJaniModel().getConstantsSubstitution() : model.asPrismProgram().getConstantsFormulasSubstitution(),
+          options.isBuildChoiceLabelsSet())) {
     // Intentionally left empty
 }
 
@@ -143,7 +151,7 @@ uint64_t StateGenerator::addPredicate(storm::expressions::Expression const& expr
     auto const& model = *implementation->model;
     auto predicate = std::make_unique<Implementation::Predicate>();
     ExpressionCompiler<DefaultArithmetic> compiler(predicate->code, model.getLayout(), model.transientVariables);
-    predicate->expression = compiler.compile(expression, ValueKind::Bool);
+    predicate->expression = compiler.compile(expression.substitute(implementation->constantsSubstitution), ValueKind::Bool);
     predicate->evaluator = std::make_unique<CompiledExpressionEvaluator<DefaultArithmetic>>(predicate->code);
     implementation->predicates.push_back(std::move(predicate));
     return implementation->predicates.size() - 1;

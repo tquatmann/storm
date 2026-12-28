@@ -103,8 +103,8 @@ class DiscreteTimePrismProgramSimulator {
      */
     uint32_t getOrAddStateIndex(uint64_t const* state);
 
-    /// The program that we are simulating.
-    storm::prism::Program const& program;
+    /// The program that we are simulating (without constants and formulas).
+    storm::prism::Program const program;
     /// Computes the behavior of states
     storm::builder::sparsemodel::StateGenerator stateGenerator;
     /// The representation of states that is used in the interface

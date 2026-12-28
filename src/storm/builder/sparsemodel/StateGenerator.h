@@ -43,7 +43,7 @@ class StateGenerator {
      */
     Behavior const& expand(uint64_t const* state, StateToId const& stateToId);
 
-    /// Registers a Boolean expression over the state variables and returns an identifier for it.
+    /// Registers a Boolean expression over the state variables and returns an identifier for it. The expression may refer to constants of the model.
     uint64_t addPredicate(storm::expressions::Expression const& expression);
     /// Evaluates the predicate with the given identifier
     bool satisfies(uint64_t const* state, uint64_t predicate) const;
