@@ -121,7 +121,7 @@ storm::builder::ExplicitModelBuilder<ValueType> makeExplicitModelBuilder(
  * Initializes a sparse model builder. In contrast to the (legacy) explicit model builder, action masks are given as functions and also supported for JANI.
  * If available, the global settings determine the number of threads, the arithmetic, and similar options of the builder.
  * @tparam ValueType Type of the probabilities in the sparse model
- * @param model SymbolicModelDescription of the model
+ * @param model SymbolicModelDescription of the model. The builder shares the ownership of the description.
  * @param options Builder options
  * @param actionMask If given, only those actions are expanded for which this function returns true. Gets the current state and the index of the action.
  * @param explorationOptions The exploration order, the state limit, and whether deadlocks are fixed
@@ -130,7 +130,7 @@ storm::builder::ExplicitModelBuilder<ValueType> makeExplicitModelBuilder(
  */
 template<typename ValueType>
 storm::builder::SparseModelBuilder<ValueType> makeSparseModelBuilder(
-    storm::languages::SymbolicModelDescription const& model, storm::builder::BuilderOptions const& options,
+    std::shared_ptr<storm::languages::SymbolicModelDescription const> const& model, storm::builder::BuilderOptions const& options,
     typename storm::builder::SparseModelBuilder<ValueType>::ActionMask const& actionMask = {},
     typename storm::builder::ExplicitModelBuilder<ValueType>::Options const& explorationOptions =
         typename storm::builder::ExplicitModelBuilder<ValueType>::Options(),
@@ -151,6 +151,20 @@ storm::builder::SparseModelBuilder<ValueType> makeSparseModelBuilder(
 }
 
 /**
+ * Initializes a sparse model builder that owns a copy of the given model description. See above for the parameters.
+ */
+template<typename ValueType>
+storm::builder::SparseModelBuilder<ValueType> makeSparseModelBuilder(
+    storm::languages::SymbolicModelDescription const& model, storm::builder::BuilderOptions const& options,
+    typename storm::builder::SparseModelBuilder<ValueType>::ActionMask const& actionMask = {},
+    typename storm::builder::ExplicitModelBuilder<ValueType>::Options const& explorationOptions =
+        typename storm::builder::ExplicitModelBuilder<ValueType>::Options(),
+    bool buildStateLookup = false) {
+    return makeSparseModelBuilder<ValueType>(std::make_shared<storm::languages::SymbolicModelDescription const>(model), options, actionMask, explorationOptions,
+                                             buildStateLookup);
+}
+
+/**
  * Builds a sparse model from the given model description. Uses the legacy builder if this is requested in the global settings.
  */
 template<typename ValueType>
@@ -165,7 +179,9 @@ std::shared_ptr<storm::models::sparse::Model<ValueType>> buildSparseModel(
             return makeExplicitModelBuilder<ValueType>(model, options, nullptr, explorationOptions).build();
         }
     }
-    return makeSparseModelBuilder<ValueType>(model, options, {}, explorationOptions).build();
+    // The builder only exists during this call. Hence, it can refer to the given model description instead of (deeply) copying it.
+    std::shared_ptr<storm::languages::SymbolicModelDescription const> const modelReference(std::shared_ptr<void>(), &model);
+    return makeSparseModelBuilder<ValueType>(modelReference, options, {}, explorationOptions).build();
 }
 
 template<typename ValueType>

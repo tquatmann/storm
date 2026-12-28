@@ -1168,8 +1168,15 @@ SparseModelBuilderSettings SparseModelBuilderSettings::fromGlobalSettings() {
 template<typename ValueType>
 SparseModelBuilder<ValueType>::SparseModelBuilder(storm::languages::SymbolicModelDescription const& model, BuilderOptions const& options,
                                                   SparseModelBuilderSettings const& settings)
-    : model(model), options(options), settings(settings) {
+    : SparseModelBuilder(std::make_shared<storm::languages::SymbolicModelDescription const>(model), options, settings) {
     // Intentionally left empty
+}
+
+template<typename ValueType>
+SparseModelBuilder<ValueType>::SparseModelBuilder(std::shared_ptr<storm::languages::SymbolicModelDescription const> model, BuilderOptions const& options,
+                                                  SparseModelBuilderSettings const& settings)
+    : model(std::move(model)), options(options), settings(settings) {
+    STORM_LOG_ASSERT(this->model, "No model given.");
 }
 
 template<typename ValueType>
@@ -1204,11 +1211,11 @@ std::shared_ptr<storm::models::sparse::Model<ValueType>> SparseModelBuilder<Valu
     constexpr auto numberDomain = sparsemodel::numberDomainOf<Number>;
     auto start = sparsemodel::Clock::now();
     std::unique_ptr<sparsemodel::CompiledModel<Arithmetic>> compiledModel;
-    if (model.isJaniModel()) {
-        compiledModel = std::make_unique<sparsemodel::CompiledJaniModel<Arithmetic>>(model.asJaniModel(), options, numberDomain);
+    if (model->isJaniModel()) {
+        compiledModel = std::make_unique<sparsemodel::CompiledJaniModel<Arithmetic>>(model->asJaniModel(), options, numberDomain);
     } else {
-        STORM_LOG_THROW(model.isPrismProgram(), storm::exceptions::NotSupportedException, "Can not build a sparse model from this model description.");
-        compiledModel = std::make_unique<sparsemodel::CompiledPrismModel<Arithmetic>>(model.asPrismProgram(), options, numberDomain);
+        STORM_LOG_THROW(model->isPrismProgram(), storm::exceptions::NotSupportedException, "Can not build a sparse model from this model description.");
+        compiledModel = std::make_unique<sparsemodel::CompiledPrismModel<Arithmetic>>(model->asPrismProgram(), options, numberDomain);
     }
     auto const& cm = *compiledModel;
     statistics.preprocessingSeconds = sparsemodel::secondsSince(start);

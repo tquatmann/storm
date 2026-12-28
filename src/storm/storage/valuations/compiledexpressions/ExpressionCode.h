@@ -146,6 +146,23 @@ struct Instruction {
 };
 static_assert(sizeof(Instruction) == 24, "Unexpected instruction size");
 
+/// True for (fused) instructions that load or compare a single variable and directly return the result.
+constexpr bool returnsResult(Op op) {
+    switch (op) {
+        case Op::LoadVarRet:
+        case Op::LoadUnpackedRet:
+        case Op::VarEqConstRet:
+        case Op::VarNeConstRet:
+        case Op::VarLtConstRet:
+        case Op::VarLeConstRet:
+        case Op::VarGtConstRet:
+        case Op::VarGeConstRet:
+            return true;
+        default:
+            return false;
+    }
+}
+
 /*!
  * Default arithmetic: 64-bit integers (with overflow detection) and doubles. Booleans are stored as 0/1 integers.
  */
@@ -229,7 +246,8 @@ struct ExactArithmetic {
 struct CompiledExpression {
     uint32_t start{0};
     ValueKind kind{ValueKind::Bool};
-    bool isConstant{false};  // if true, the code is a single Push instruction followed by Ret
+    bool isConstant{false};           // if true, the code is a single Push instruction followed by Ret
+    bool isSingleInstruction{false};  // if true, the code is a single instruction that also returns the result (see returnsResult)
 };
 
 /*!
@@ -274,7 +292,7 @@ class CompiledExpressionEvaluator {
                 stack[0].i = expressionCode->instructions[expr.start].imm.i;
                 return stack[0];
             }
-            if (evaluateSingleInstruction(expressionCode->instructions[expr.start], ctx)) {
+            if (expr.isSingleInstruction && evaluateSingleInstruction(expressionCode->instructions[expr.start], ctx)) {
                 return stack[0];
             }
         }
@@ -295,7 +313,7 @@ class CompiledExpressionEvaluator {
    private:
     void run(uint32_t start, EvaluationContext<Arithmetic> const& ctx);
 
-    /// Handles expressions that consist of a single (fused) instruction without entering the interpreter loop. Returns false for other expressions.
+    /// Executes instructions for which returnsResult holds without entering the interpreter loop. Returns false for other instructions.
     bool evaluateSingleInstruction(Instruction const& instr, EvaluationContext<Arithmetic> const& ctx) {
         auto const raw = [&]() { return static_cast<int64_t>((ctx.words[instr.a] >> instr.shift) & instr.mask); };
         switch (instr.op) {

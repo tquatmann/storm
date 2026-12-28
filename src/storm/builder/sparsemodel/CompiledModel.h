@@ -98,26 +98,27 @@ struct CompiledDestination {
     bool hasMultipleLevels;
 };
 
-struct CompiledEdge {
-    uint32_t automaton;  // index of the automaton in the parallel composition
-    uint64_t actionIndex;
-    uint64_t originEncoding;  // identifies the edge in the input model (see CompiledModel::createChoiceOrigins)
-    CompiledExpression guard;
-    bool hasRate{false};                                    // true if the edge has an exponentially distributed delay (or, for DTMCs, a weight)
-    CompiledNumber rate;                                    // only if hasRate and not CompiledModel::ratesAtDestinations
-    uint64_t player{storm::storage::INVALID_PLAYER_INDEX};  // owner if the edge is taken independently (games only)
-    uint32_t destinationsBegin, destinationsEnd;
-    std::vector<uint32_t> writtenStateVariables;  // sorted
-
+/// The data that is needed to decide whether an edge is enabled comes first, so that it fits into a single cache line. The whole edge should fit into two.
+struct alignas(64) CompiledEdge {
     /*!
      * Guard prefilter: the guard can only hold if (state[prefilterWord[k]] & prefilterMask[k]) == prefilterValue[k] for all k < numPrefilterWords.
      * Derived from conjuncts of the form "v = c". If guardIsPrefilter, the prefilter is equivalent to the guard and the guard needs no evaluation.
      */
-    uint32_t numPrefilterWords{0};
-    bool guardIsPrefilter{false};
-    std::array<uint32_t, 2> prefilterWord{};
     std::array<uint64_t, 2> prefilterMask{};
     std::array<uint64_t, 2> prefilterValue{};
+    std::array<uint32_t, 2> prefilterWord{};
+    uint32_t numPrefilterWords{0};
+    CompiledExpression guard;
+    bool guardIsPrefilter{false};
+    bool hasRate{false};  // true if the edge has an exponentially distributed delay (or, for DTMCs, a weight)
+    uint32_t automaton;   // index of the automaton in the parallel composition
+    uint32_t destinationsBegin, destinationsEnd;
+
+    CompiledNumber rate;  // only if hasRate and not CompiledModel::ratesAtDestinations
+    uint64_t actionIndex;
+    uint64_t originEncoding;                                // identifies the edge in the input model (see CompiledModel::createChoiceOrigins)
+    uint64_t player{storm::storage::INVALID_PLAYER_INDEX};  // owner if the edge is taken independently (games only)
+    std::vector<uint32_t> writtenStateVariables;            // sorted
 
     inline bool passesPrefilter(uint64_t const* state) const {
         for (uint32_t k = 0; k < numPrefilterWords; ++k) {

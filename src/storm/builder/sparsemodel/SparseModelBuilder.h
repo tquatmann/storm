@@ -95,7 +95,12 @@ class SparseModelBuilder {
      */
     using ActionMask = std::function<bool(storm::expressions::SimpleValuation const&, uint64_t)>;
 
+    /// Creates a builder that owns a copy of the given model.
     SparseModelBuilder(storm::languages::SymbolicModelDescription const& model, BuilderOptions const& options,
+                       SparseModelBuilderSettings const& settings = SparseModelBuilderSettings());
+
+    /// Creates a builder that shares the given model. Avoids copying the model, which takes a noticeable amount of time for large model descriptions.
+    SparseModelBuilder(std::shared_ptr<storm::languages::SymbolicModelDescription const> model, BuilderOptions const& options,
                        SparseModelBuilderSettings const& settings = SparseModelBuilderSettings());
 
     /// Sets a function that restricts the actions. Implies that the model is built with a single thread.
@@ -118,7 +123,7 @@ class SparseModelBuilder {
     template<typename Arithmetic, typename Number>
     std::shared_ptr<storm::models::sparse::Model<ValueType>> buildWithArithmetic();
 
-    storm::languages::SymbolicModelDescription model;
+    std::shared_ptr<storm::languages::SymbolicModelDescription const> model;
     BuilderOptions options;
     SparseModelBuilderSettings settings;
     ActionMask actionMask;

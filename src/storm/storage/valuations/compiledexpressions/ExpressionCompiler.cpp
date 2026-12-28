@@ -438,7 +438,8 @@ CompiledExpression ExpressionCompiler<Arithmetic>::compile(storm::expressions::E
             optimize(start);
         }
     }
-    return CompiledExpression{start, r.kind, r.isConstant};
+    bool const isSingleInstruction = !Arithmetic::IsExact && !r.isConstant && returnsResult(expressionCode.instructions[start].op);
+    return CompiledExpression{start, r.kind, r.isConstant, isSingleInstruction};
 }
 
 template<typename Arithmetic>

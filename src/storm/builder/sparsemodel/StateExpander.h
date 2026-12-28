@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
+#include <type_traits>
 #include <vector>
 
 #include "storm/builder/sparsemodel/CompiledModel.h"
@@ -645,7 +647,9 @@ class StateExpander {
             if (edge.hasRate) {
                 if (!model.ratesAtDestinations) {
                     Number const rate = evaluate(edge.rate, preCtx);
-                    checkNotNegative(rate, "rate");
+                    if (numbers::isNegative(rate)) [[unlikely]] {
+                        throwNegative(rate, "rate");
+                    }
                     rateProduct *= rate;
                 }
                 hasRate = true;
@@ -715,8 +719,7 @@ class StateExpander {
                 }
             }
             if (!storm::utility::isZero(probability)) {
-                checkFinite(probability, "probability or rate");
-                checkNotNegative(probability, "probability or rate");
+                checkProbabilityOrRate(probability);
                 applyDestinations(k, checkWriteConflicts);
                 uint32_t const targetId = idOf(successorPointer);
                 entries.emplace_back(targetId, hasRate && model.kind != ModelKind::Dtmc ? Number(probability * rateProduct) : probability);
@@ -745,10 +748,8 @@ class StateExpander {
             }
         }
         bool const probabilitySumIsRate = hasRate && model.ratesAtDestinations;
-        if (model.explorationChecks && !probabilitySumIsRate) {
-            STORM_LOG_THROW(numbers::mightBeOne(probabilitySum, model.stochasticTolerance), storm::exceptions::WrongFormatException,
-                            "Probabilities do not sum to one for some edge (actually sum to " << probabilitySum << ") in state "
-                                                                                              << model.stateToString(currentState) << ".");
+        if (model.explorationChecks && !probabilitySumIsRate && !numbers::mightBeOne(probabilitySum, model.stochasticTolerance)) [[unlikely]] {
+            throwProbabilitySum(probabilitySum);
         }
         if (hasRate && model.kind != ModelKind::Dtmc) {
             choice.weight = probabilitySumIsRate ? probabilitySum : rateProduct;
@@ -772,18 +773,57 @@ class StateExpander {
     /// Floating point computations might yield infinity or NaN (e.g. due to a division by zero), which is not a valid probability, rate, or reward.
     inline void checkFinite(Number const& value, char const* description) const {
         if constexpr (!Arithmetic::IsExact) {
-            STORM_LOG_THROW(numbers::isFinite(value), storm::exceptions::WrongFormatException,
-                            "The " << description << " " << value << " in state " << model.stateToString(currentState) << " is not finite.");
+            if (!numbers::isFinite(value)) [[unlikely]] {
+                throwNotFinite(value, description);
+            }
         }
     }
 
-    inline void checkNotNegative(Number const& value, char const* description) const {
-        STORM_LOG_THROW(!numbers::isNegative(value), storm::exceptions::WrongFormatException,
+    /// Checks that the given (non-zero) probability or rate is finite and not negative.
+    inline void checkProbabilityOrRate(Number const& value) const {
+        if constexpr (std::is_same_v<Number, double>) {
+            // This check is carried out for each transition. Also covers NaN, for which all comparisons are false.
+            if (value > 0.0 && value <= std::numeric_limits<double>::max()) [[likely]] {
+                return;
+            }
+        }
+        checkFinite(value, "probability or rate");
+        if (numbers::isNegative(value)) [[unlikely]] {
+            throwNegative(value, "probability or rate");
+        }
+    }
+
+    // Assembling the error messages is kept out of the (performance critical) functions that detect the errors.
+    [[noreturn, gnu::noinline, gnu::cold]] void throwNotFinite(Number const& value, char const* description) const {
+        STORM_LOG_THROW(false, storm::exceptions::WrongFormatException,
+                        "The " << description << " " << value << " in state " << model.stateToString(currentState) << " is not finite.");
+    }
+
+    [[noreturn, gnu::noinline, gnu::cold]] void throwNegative(Number const& value, char const* description) const {
+        STORM_LOG_THROW(false, storm::exceptions::WrongFormatException,
                         "The " << description << " " << value << " in state " << model.stateToString(currentState) << " is negative.");
     }
 
+    [[noreturn, gnu::noinline, gnu::cold]] void throwOutOfBounds(PackedVariable const& variable, int64_t value) const {
+        STORM_LOG_THROW(false, storm::exceptions::WrongFormatException,
+                        "The assignment of value " << value << " to variable '" << variable.name() << "' is out of bounds [" << variable.lower << ", "
+                                                   << variable.upper << "] (in state " << model.stateToString(currentState) << ").");
+    }
+
+    [[noreturn, gnu::noinline, gnu::cold]] void throwWriteConflict(uint32_t varIndex) const {
+        STORM_LOG_THROW(false, storm::exceptions::WrongFormatException,
+                        "Multiple writes to variable '" << layout.getVariable(varIndex).name() << "' in synchronizing edges (in state "
+                                                        << model.stateToString(currentState) << ").");
+    }
+
+    [[noreturn, gnu::noinline, gnu::cold]] void throwProbabilitySum(Number const& sum) const {
+        STORM_LOG_THROW(false, storm::exceptions::WrongFormatException,
+                        "Probabilities do not sum to one for some edge (actually sum to " << sum << ") in state " << model.stateToString(currentState) << ".");
+    }
+
     /// Carries out the given assignment to a state variable. Right-hand sides are read from ctx.
-    inline void writeStateAssignment(uint64_t* target, CompiledAssignment const& assignment, EvaluationContext<Arithmetic> const& ctx, bool& outOfBounds) {
+    [[gnu::always_inline]] inline void writeStateAssignment(uint64_t* target, CompiledAssignment const& assignment, EvaluationContext<Arithmetic> const& ctx,
+                                                            bool& outOfBounds) {
         switch (assignment.shape) {
             case CompiledAssignment::Shape::Constant:
                 writeStateVariable(target, assignment.index, assignment.constant, outOfBounds);
@@ -800,12 +840,12 @@ class StateExpander {
         writeStateVariable(target, assignment.index, Arithmetic::toInt(evaluator.evaluate(assignment.value, ctx)), outOfBounds);
     }
 
-    inline void writeStateVariable(uint64_t* target, uint32_t varIndex, int64_t v, bool& outOfBounds) {
+    [[gnu::always_inline]] inline void writeStateVariable(uint64_t* target, uint32_t varIndex, int64_t v, bool& outOfBounds) {
         auto const& pv = layout.getVariable(varIndex);
-        if (!pv.inBounds(v)) {
-            STORM_LOG_THROW(model.addOutOfBoundsState, storm::exceptions::WrongFormatException,
-                            "The assignment of value " << v << " to variable '" << pv.name() << "' is out of bounds [" << pv.lower << ", " << pv.upper
-                                                       << "] (in state " << model.stateToString(currentState) << ").");
+        if (!pv.inBounds(v)) [[unlikely]] {
+            if (!model.addOutOfBoundsState) {
+                throwOutOfBounds(pv, v);
+            }
             outOfBounds = true;
             return;
         }
@@ -813,9 +853,9 @@ class StateExpander {
     }
 
     inline void markWrite(uint32_t varIndex) {
-        STORM_LOG_THROW(writeStamp[varIndex] != writeStampValue, storm::exceptions::WrongFormatException,
-                        "Multiple writes to variable '" << layout.getVariable(varIndex).name() << "' in synchronizing edges (in state "
-                                                        << model.stateToString(currentState) << ").");
+        if (writeStamp[varIndex] == writeStampValue) [[unlikely]] {
+            throwWriteConflict(varIndex);
+        }
         writeStamp[varIndex] = writeStampValue;
     }
 
@@ -1022,8 +1062,9 @@ class StateExpander {
                 if (model.addOverlappingGuardsLabel) {
                     flags |= stateflags::OverlappingGuards;
                 }
-                computeRelativeWeights();
-                emit(group, model.kind == ModelKind::Dtmc ? &rewardFactors : nullptr);
+                bool const isDtmc = model.kind == ModelKind::Dtmc;
+                computeRelativeWeights(isDtmc || !actionRewardModels.empty());
+                emit(group, isDtmc ? &rewardFactors : nullptr);
             } else {
                 emit(group, nullptr);
             }
@@ -1039,7 +1080,7 @@ class StateExpander {
                 flags |= stateflags::Markovian;
                 numberOfMergedChoices = group.size();
                 if (group.size() > 1 && !actionRewardModels.empty()) {
-                    computeRelativeWeights();  // the reward of each edge is only collected if the edge wins the race
+                    computeRelativeWeights(true);  // the reward of each edge is only collected if the edge wins the race
                 }
                 emit(group, nullptr);
                 rewardFactors.clear();
@@ -1057,8 +1098,9 @@ class StateExpander {
         return flags;
     }
 
-    /// Stores the relative weight of each choice in the current group (i.e. the weight divided by the total weight of the group) in rewardFactors.
-    void computeRelativeWeights() {
+    /// Checks that the total weight of the current group is positive. If requested, stores the relative weight of each choice in the group (i.e. the
+    /// weight divided by the total weight of the group) in rewardFactors.
+    void computeRelativeWeights(bool storeRelativeWeights) {
         Number total = zero;
         for (auto const c : group) {
             total += choices[c].weight;
@@ -1067,8 +1109,10 @@ class StateExpander {
             numbers::isInvertible(total), storm::exceptions::WrongFormatException,
             "The sum " << total << " of the weights of the edges that are enabled in state " << model.stateToString(currentState) << " is not positive.");
         rewardFactors.clear();
-        for (auto const c : group) {
-            rewardFactors.push_back(choices[c].weight / total);
+        if (storeRelativeWeights) {
+            for (auto const c : group) {
+                rewardFactors.push_back(choices[c].weight / total);
+            }
         }
     }
 
