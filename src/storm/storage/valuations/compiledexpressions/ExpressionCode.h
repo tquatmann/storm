@@ -219,6 +219,12 @@ struct ExactArithmetic {
     using Value = storm::RationalNumber;
     using Real = storm::RationalNumber;
     static constexpr bool IsExact = true;
+#if defined(STORM_HAVE_CLN) && defined(STORM_USE_CLN_EA)
+    // Copies of a CLN number share their data. The reference counter is not protected against concurrent accesses.
+    static constexpr bool IsThreadSafe = false;
+#else
+    static constexpr bool IsThreadSafe = true;
+#endif
 
     static Value fromInt(int64_t v) {
         return rationalFromInt(v);

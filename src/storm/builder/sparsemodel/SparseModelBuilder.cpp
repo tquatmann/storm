@@ -1234,6 +1234,12 @@ std::shared_ptr<storm::models::sparse::Model<ValueType>> SparseModelBuilder<Valu
         numThreads = 1;
         effectiveSettings.storage = Kind::Sequential;
     }
+    if constexpr (Arithmetic::IsExact) {
+        if (!Arithmetic::IsThreadSafe && numThreads > 1) {
+            STORM_LOG_WARN("Storm uses CLN for exact arithmetic, which does not support multiple threads. Building the model with a single thread.");
+            numThreads = 1;
+        }
+    }
     if (settings.explorationOrder == ExplorationOrder::Dfs && numThreads > 1) {
         STORM_LOG_WARN("Depth-first exploration is only supported with a single thread. Using breadth-first exploration in parallel.");
     }
