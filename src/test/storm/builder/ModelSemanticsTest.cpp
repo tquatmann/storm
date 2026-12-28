@@ -100,9 +100,13 @@ std::vector<std::shared_ptr<Model>> build(ModelType const& model, storm::builder
     return result;
 }
 
+/// Builds the model with the legacy builder and adds it to the given models. Does nothing if there is no SMT solver, which the legacy builder always needs.
 template<typename ModelType>
-std::shared_ptr<Model> buildLegacy(ModelType const& model, storm::builder::BuilderOptions const& options = fullOptions()) {
-    return storm::builder::ExplicitModelBuilder<double>(model, storm::generator::NextStateGeneratorOptions(options)).build();
+void addLegacy([[maybe_unused]] std::vector<std::shared_ptr<Model>>& models, [[maybe_unused]] ModelType const& model,
+               [[maybe_unused]] storm::builder::BuilderOptions const& options = fullOptions()) {
+#ifdef STORM_HAVE_SMT_SOLVER
+    models.push_back(storm::builder::ExplicitModelBuilder<double>(model, storm::generator::NextStateGeneratorOptions(options)).build());
+#endif
 }
 
 storm::prism::Program parsePrism(std::string const& program) {
@@ -153,7 +157,9 @@ TEST(ModelSemanticsTest, RepeatedAutomaton) {
         "system": {"elements": [{"automaton": "A"}, {"automaton": "A"}]}})";
     auto const getModel = [&input]() { return storm::api::parseJaniModelFromString(input).first; };
     // The copies of the automaton are created when building the model, which only works once
-    for (auto const& model : {build(getModel(), fullOptions(), false).front(), buildLegacy(getModel())}) {
+    auto models = build(getModel(), fullOptions(), false);
+    addLegacy(models, getModel());
+    for (auto const& model : models) {
         // Each instance has its own variable
         EXPECT_EQ(4ul, model->getNumberOfStates());
         EXPECT_EQ(8ul, model->getNumberOfChoices());
@@ -256,10 +262,11 @@ TEST(ModelSemanticsTest, Arithmetic) {
             return parseJani(
                 {.features = derived, .edges = edgeTo(value, binary("=", R"("x")", "9")), .lower = "-9", .upper = "9", .initial = R"(, "initial-value": 9)"});
         };
-        for (auto const& model : build(getModel(), fullOptions(), withExact)) {
+        auto models = build(getModel(), fullOptions(), withExact);
+        addLegacy(models, getModel());
+        for (auto const& model : models) {
             result.merge(getStates(*model, {"x"}));
         }
-        result.merge(getStates(*buildLegacy(getModel()), {"x"}));
         result.erase("x=9");
         return result;
     };
@@ -441,7 +448,7 @@ module m
 endmodule
 )");
     auto models = build(program, options);
-    models.push_back(buildLegacy(program, options));
+    addLegacy(models, program, options);
     for (auto const& model : models) {
         auto const& pomdp = *model->as<storm::models::sparse::Pomdp<double>>();
         ASSERT_EQ(3ul, pomdp.getNumberOfStates());
@@ -469,7 +476,7 @@ module m
 endmodule
 )");
     models = build(unwritten, options);
-    models.push_back(buildLegacy(unwritten, options));
+    addLegacy(models, unwritten, options);
     for (auto const& model : models) {
         auto const& observations = model->as<storm::models::sparse::Pomdp<double>>()->getObservationValuations();
         ASSERT_EQ(3ul, observations.getNumberOfEntities());
